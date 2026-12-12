@@ -56,7 +56,7 @@ photoStrippedSize#e0b0bc2e type:string bytes:bytes = PhotoSize;
 
 `document` 包含大小、MIME 类型、属性、缩略图、所在数据中心和取文件所需的信息。原文件字节不会按文件大小塞进消息更新。小预览可以内联，例如 `photoStrippedSize.bytes`。正文、说明、实体和富文本结构也可以内联，不能把这套机制推广成任意大字段都会自动转引用。
 
-实时消息先在对应序列检查 `local_pts + pts_count == pts`。私聊和普通群使用公共序列，频道和超级群分别维护自己的序列。应用包含媒体描述的消息后即可推进进度。消息缺口通过 `updates.getDifference` 或 `updates.getChannelDifference` 恢复。补差成功不表示附件已缓存，下载成功也不能填补消息缺口。
+实时消息先在对应序列检查 `local_pts + pts_count == pts`。私聊和普通群使用公共序列，频道和超级群分别维护自己的序列。应用包含媒体描述的消息后即可推进进度。更新缺口通过 `updates.getDifference` 或 `updates.getChannelDifference` 补差；若[超级群的旧增量已过期](telegram-api.md#超级群离线后的大缺口)，重建进度时连中间的消息都不必全部取回。同步追平不表示附件已缓存，下载附件也不能填补更新缺口。
 
 ## 3. 获取文件字节
 

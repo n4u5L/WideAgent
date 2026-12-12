@@ -42,7 +42,8 @@ WideHarness 是面向桌面端、Web 和 Android 的多端 Agent 项目。计划
 | 首次登录，无本地状态 | `updates.getState()` 取得当前 `pts, qts, date, seq, unread_count`。初始频道进度可取自 `messages.getDialogs` 返回的 `dialog.pts`。历史内容另用 `messages.getHistory` 加载。 |
 | 已有状态启动，或公共序列缺口 | `updates.getDifference(pts, date, qts, …)` 从本地进度补差。请求不传 `seq`，响应可校准 `seq`。直接用最新状态覆盖旧进度会跳过离线更新。 |
 | 底层会话重建 | `new_session_created` 不含 `seq`，提示可能漏推。已有同步状态时触发补差。 |
-| 频道缺口或 `updateChannelTooLong` | `updates.getChannelDifference(channel, filter, pts, limit, …)` 独立补差，直到 `final`。启动时可由公共差量提示哪些频道需要追赶。 |
+| 频道缺口或 `updateChannelTooLong` | `updates.getChannelDifference(channel, filter, pts, limit, …)` 独立补差。提示不表示增量已过期；`limit` 只限制单页，常规差量未置 `final` 则续拉。 |
+| 返回 `updates.channelDifferenceTooLong` | 旧增量无法接续。可用 `dialog.pts` 和最近消息重建该群状态，校验或丢弃旧缓存，历史按需取。不要按固定阈值跳过更新。详见[超级群离线后的大缺口](docs/telegram-api.md#超级群离线后的大缺口)。 |
 
 `differenceEmpty` 也返回 `date, seq`。`differenceSlice` 应用本页后保存 `intermediate_state` 并续拉，`difference` 保存最终 `state`。`differenceTooLong` 只返回 `pts`，需重建受影响的状态，必要时另取历史。它与推送侧的 `updatesTooLong` 含义不同。补差期间应协调同一序列的实时推送，避免重复补差或覆盖新进度。
 
@@ -78,6 +79,8 @@ WideHarness 是面向桌面端、Web 和 Android 的多端 Agent 项目。计划
 以下仅记录讨论方向，尚未确定编码、接口签名或同步规则。三种运行方式可共享同一套业务语义。
 
 - 公共 `pts` 管理会话目录和账号状态, 按 `session_id` 为整棵树维护一条 `session_pts`，按 `thread_id` 区分事件归属。不同会话可并发执行。子 Agent 可并发执行，持久化事件在树内按提交顺序推进。
-- 保留 `updates.getState` 和 `updates.getDifference`。将 `updates.getChannelDifference` 映射为 `updates.getSessionDifference`，将 `messages.getDialogs`、`messages.getHistory` 分别映射为 `sessions.getSessions`、`threads.getHistory`。另考虑 `sessions.getSnapshot` 和显式订阅。快照应携带与内容一致的进度。
+- 保留 `updates.getState` 和 `updates.getDifference`。将 `updates.getChannelDifference` 映射为 `updates.getSessionDifference`，将 `messages.getDialogs`、`messages.getHistory` 分别映射为 `sessions.getSessions`、`threads.getHistory`。由 `sessions.getSession` 返回活动及待办索引和对应的树进度。历史可按锚点跳转，翻页不覆盖已有 `pts`。详见[多端协议提案](docs/protocol.md)。
+- 公共目录与各树独立判断日志过期和整轮补差预算，单页 `limit` 不决定是否重建。`differenceTooLong` 重建公共目录，`sessionDifferenceTooLong` 用同一快照的整树活动及待办索引和 `Cursor` 重建该树，不能只改 `pts`。见[差量分页与基线重建](docs/protocol.md#差量分页与基线重建)。
+- [WideAgent 服务端设计](docs/server.md)是独立提案，不能从 Telegram 客户端反推其服务端实现。建议在同一事务中提交业务状态、进度、日志、回执和待执行工作。外部操作结果不明时先核对。可用 `python3 -B docs/check_server.py -v` 复跑 SQLite 设计检查。
 - 若每批只覆盖一个同步域内的连续事件，可在批次上携带 `pts, pts_count`，暂缓独立 `seq`。需保证所有可靠事件都纳入可恢复序列，并明确重叠批次的处理。草稿、工具进度可用独立 `revision` 和最新快照，正式结果和审批事件需要可靠恢复。
 - 若选 Protobuf，可用字段编号兼容新增字段，删除字段后保留编号和名称。Layer 管理不兼容的业务语义，Capabilities 描述可选能力。旧客户端可能把未知 `oneof` 分支视为未设置。遇到无法识别的必处理事件（如审批请求）时，不能直接忽略并推进 `pts`。

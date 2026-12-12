@@ -46,7 +46,7 @@ updateMessageID#4e90bfd6 id:int random_id:long = Update;
 
 - **发送方**调用 `messages.sendMessage`，其 `random_id` 用于本次正式发送的重试去重和本地待发送项关联。同一草稿可以重复使用草稿 ID 推送不同内容。两种 ID 的用途不同，不要求数值相等。正式发送返回 `Updates`，可能通过 `updateMessageID` 给出服务器 ID 映射，也可能返回 `updateShortSentMessage`。
 - **接收方**在普通私聊中可得到 `updateNewMessage`，也可能收到短包或差量中的 `new_messages`。收到的普通 [`message`](../.reference/tdesktop/Telegram/SourceFiles/mtproto/scheme/api.tl#L126) 没有指明来源草稿的 `random_id`。接收方不能把发送侧的 `updateMessageID` 当成关联草稿的依据。消息的内容、时间和 ID 以正式结果为准。
-- **进度恢复**遵循[普通更新规则](https://core.telegram.org/api/updates)。实时消息按所属消息序列检查 `local_pts + pts_count == pts`，缺口未补齐时不能越过缺口。私聊和普通群用公共 `updates.getDifference`，频道和超级群的正式消息用独立 `updates.getChannelDifference`。差量中的消息可直接出现在 `new_messages`，进度取自响应的状态或频道 `pts`，无需为每条消息倒推一条实时事件。
+- **进度恢复**遵循[普通更新规则](https://core.telegram.org/api/updates)。实时消息按所属序列检查 `local_pts + pts_count == pts`，不能用一条不连续的推送直接推进进度。私聊和普通群用公共 `updates.getDifference`，频道和超级群用独立 `updates.getChannelDifference`。常规差量中的消息可直接出现在 `new_messages`，进度取自响应的状态或频道 `pts`，无需为每条消息倒推一条实时事件。若返回 [`updates.channelDifferenceTooLong`](telegram-api.md#超级群离线后的大缺口)，则重建该群状态，`messages` 仅含最近消息，不保证逐条重放离线期间的正式消息。
 
 ## 两端如何管理临时气泡
 

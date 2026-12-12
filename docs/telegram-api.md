@@ -10,6 +10,7 @@
 | 读取配置 | `help.getConfig` 取基础运行参数，`help.getAppConfig` 取可动态更新的客户端配置 |
 | 首次建立本地进度 | `updates.getState` 取公共进度，`messages.getDialogs` 还可提供频道进度 |
 | 恢复已有数据 | `updates.getDifference` 补公共差量，`updates.getChannelDifference` 补单个频道或超级群 |
+| [超级群离线后的大缺口](#超级群离线后的大缺口) | 旧增量不可接续时，重建该群状态和 `pts`，历史按需取回 |
 | 浏览和修改消息 | `messages.getDialogs` 看会话列表，`messages.getHistory` 看消息页，`messages.sendMessage` 发送，`messages.deleteHistory` 批量清理 |
 
 另见 [API 初始化](https://core.telegram.org/api/invoking)、[更新同步](https://core.telegram.org/api/updates) 和 [分页规则](https://core.telegram.org/api/offsets)。
@@ -114,10 +115,28 @@ updates.getChannelDifference#3173d78
     = updates.ChannelDifference;
 ```
 
-从指定频道自己的 `pts` 获取差量。`filter` 可限制消息范围，`limit` 控制本次请求。常规结果按返回的 `pts` 推进，未置 `final` 时继续请求。当前正在查看的频道仍可在完成后按 `timeout` 短轮询。`channelDifferenceTooLong` 提供 `dialog` 和消息等数据供重建。
+频道和超级群各有独立的 `pts`。已有本地状态时，启动补公共差量即可从中收到 [`updateChannelTooLong`](https://core.telegram.org/constructor/updateChannelTooLong)，无需遍历所有群。这个提示要求主动拉取该群差量，**不表示旧增量已经过期**。发现频道 `pts` 缺口也可以触发同一请求。
 
-- **tdesktop**　常规请求用空过滤器、`limit=100`，依触发路径设置 `force`。另有带消息 ID 区间的校验请求。活跃会话按返回的 `timeout` 安排下次轮询，缺省 1 秒。 [api_updates.cpp:422](../.reference/tdesktop/Telegram/SourceFiles/api/api_updates.cpp#L422) · [api_updates.cpp:808](../.reference/tdesktop/Telegram/SourceFiles/api/api_updates.cpp#L808) · [api_updates.cpp:911](../.reference/tdesktop/Telegram/SourceFiles/api/api_updates.cpp#L911)
-- **tweb**　使用空过滤器、`limit=1000`，省略 `force`。订阅按频道计数，首次立即检查，之后每 3 秒检查，避开正在同步或刚拉取过的频道。过长时删除该频道状态并发出 `updateChannelReload`。 [apiUpdatesManager.ts:543](../.reference/tweb/src/lib/appManagers/apiUpdatesManager.ts#L543) · [apiUpdatesManager.ts:1036](../.reference/tweb/src/lib/appManagers/apiUpdatesManager.ts#L1036)
+`filter` 可限制消息范围。**`limit` 只限制单次返回量**，频道接口没有第 6 节公共差量的 `pts_total_limit` 参数。常规差量未置 `final` 时，保存本页进度并从该位置续拉。即使 `limit=100`，只要旧增量仍可接续，也可能要拉很多页。完成后，仅对正在查看的频道或超级群按 `timeout` 短轮询。
+
+| [返回类型](../.reference/tdesktop/Telegram/SourceFiles/mtproto/scheme/api.tl#L782) | 内容与处理 |
+| --- | --- |
+| `updates.channelDifferenceEmpty` | 没有待应用的更新，采用返回的 `pts` |
+| `updates.channelDifference` | 应用 `new_messages`、`other_updates`，采用本页 `pts` |
+| [`updates.channelDifferenceTooLong`](https://core.telegram.org/constructor/updates.channelDifferenceTooLong) | 旧进度无法接续。`dialog.pts` 提供新基线，`messages` 是最近的消息，不是从旧进度开始的第一页。此结果没有顶层 `pts` 或 `other_updates` |
+
+### 超级群离线后的大缺口
+
+**追平 `pts` 不要求下载离线期间的全部消息。** [官方文档](https://core.telegram.org/api/updates#recovering-gaps-for-very-old-messages)说明，用于补差的更新序列（Message Box）容量有限。每个超级群或频道通常保留约 10 万个 `pts` 的跨度，私聊和普通群共享的公共序列通常约 500 万。这是可变的服务端实现细节，既不是消息条数，也不是聊天历史的保留期限。客户端以返回类型为准，不按这些数字自行跳过更新。
+
+例如离线前该群 `pts=100000`，重连时已到 `400000`。若旧增量已过期，服务端可返回 `channelDifferenceTooLong`，附 `dialog.pts=400000` 和最近一批消息。客户端重建该群状态后，下一条 `pts=400001, pts_count=1` 的更新就能正常接续。中间的历史可以一直未加载，重建本身也不把这些消息标为已读。
+
+离线期间已缓存的消息可能被编辑或删除，不能只改进度。两端的处理不同：
+
+- **tdesktop**　[常规请求](../.reference/tdesktop/Telegram/SourceFiles/api/api_updates.cpp#L808)用空过滤器、[`limit=100`](../.reference/tdesktop/Telegram/SourceFiles/api/api_updates.cpp#L88)，依触发路径设置 `force`。[收到过长差量](../.reference/tdesktop/Telegram/SourceFiles/api/api_updates.cpp#L434)时，若已有历史，先标记缓存未覆盖底部，尝试用旧 `pts` 和[已加载的消息 ID 区间](../.reference/tdesktop/Telegram/SourceFiles/api/api_updates.cpp#L880)另发校验请求。随后用 `dialog.pts` 初始化频道进度，应用会话和最近消息。活跃会话的轮询超时缺省为 1 秒。
+- **tweb**　[常规请求](../.reference/tweb/src/lib/appManagers/apiUpdatesManager.ts#L543)用空过滤器、`limit=1000`，省略 `force`。[订阅](../.reference/tweb/src/lib/appManagers/apiUpdatesManager.ts#L1036)按频道计数，首次立即检查，之后每 3 秒检查，避开正在同步或刚拉取过的频道。过长时[删除该群进度](../.reference/tweb/src/lib/appManagers/apiUpdatesManager.ts#L564)，发出本地 `updateChannelReload`，[清理该群缓存并重载会话](../.reference/tweb/src/lib/appManagers/appMessagesManager.ts#L13055)。重载调用 [`messages.getPeerDialogs`](../.reference/tweb/src/lib/appManagers/appMessagesManager.ts#L7406)，不直接复用过长差量中的 `dialog`。
+
+**旧消息按需取回。** 普通浏览用第 9 节的 `messages.getHistory`。若要修复超出频道更新窗口的历史缺口，官方指出该方法也受窗口限制，应在实际查看时用 [`channels.getMessages`](https://core.telegram.org/method/channels.getMessages) 按 ID 分批查询所需区间，每批最多 200 个 ID。极旧消息仍可能不可访问。可单独记录已核实的区间，避免把删除造成的 ID 跳号当成漏收。
 
 ## 8. [messages.getDialogs](https://core.telegram.org/method/messages.getDialogs) · 分页读取会话列表
 
@@ -158,6 +177,16 @@ messages.getHistory#4423e6c5
 
 - **tdesktop**　本地可见的两个专用调用中，`requestFakeChatListMessage` 取最近 2 条以补列表预览，`requestGroupAround` 以目标消息为锚点，用 `add_offset=-10, limit=19` 补齐相册。 [data_histories.cpp:585](../.reference/tdesktop/Telegram/SourceFiles/data/data_histories.cpp#L585) · [data_histories.cpp:634](../.reference/tdesktop/Telegram/SourceFiles/data/data_histories.cpp#L634)
 - **tweb**　`requestHistory` 统一构造偏移和数量，普通历史分支用 `max_id=min_id=hash=0`。回复、收藏和搜索场景分流到其他方法。等待结果期间若频道可见边界发生变化，会重新请求。 [appMessagesManager.ts:15073](../.reference/tweb/src/lib/appManagers/appMessagesManager.ts#L15073) · [appMessagesManager.ts:15178](../.reference/tweb/src/lib/appManagers/appMessagesManager.ts#L15178)
+
+### 历史页、已读位置与更新位置
+
+在超级群中，可以保留上次浏览的窗口，再用 `offset_id=0, offset_date=0, add_offset=0, limit=50` 请求最新一页，不必先取两者之间的消息。实际返回数量受可见范围等条件限制。[`dialog`](../.reference/tdesktop/Telegram/SourceFiles/mtproto/scheme/api.tl#L225) 分别存放 `top_message`（最新消息）、`read_inbox_max_id`（收件已读边界）和可选的 `pts`（频道更新位置）。历史查询不等于调用 [`channels.readHistory`](../.reference/tdesktop/Telegram/SourceFiles/mtproto/scheme/api.tl#L3026)，屏内滚动偏移也不是 `pts`。
+
+[`messages.channelMessages`](../.reference/tdesktop/Telegram/SourceFiles/mtproto/scheme/api.tl#L300) 的 `count`、本页 `messages` 长度和 `pts` 含义不同。`pts` 是事件序列的位置，[编辑](../.reference/tdesktop/Telegram/SourceFiles/mtproto/scheme/api.tl#L366)和[删除](../.reference/tdesktop/Telegram/SourceFiles/mtproto/scheme/api.tl#L357)也能推进它。对带 `pts_count` 的实时更新，连续条件是 `local_pts + pts_count == pts`。`pts_count` 可以为零，不是外层更新数组的长度。
+
+本地 tweb [处理历史结果](../.reference/tweb/src/lib/appManagers/appMessagesManager.ts#L15230)时，若有 `pts` 就调用 [`addChannelState`](../.reference/tweb/src/lib/appManagers/apiUpdatesManager.ts#L682)。其中 `??=` 只在没有该频道状态时初始化。首次只取一页也能建立频道进度；已有进度时，翻到最新页不覆盖它，漏掉的更新仍走[频道补差](../.reference/tweb/src/lib/appManagers/apiUpdatesManager.ts#L543)。这条路径不适用于共享公共进度的普通群。
+
+类似地，[`messages.getPeerDialogs`](../.reference/tdesktop/Telegram/SourceFiles/mtproto/scheme/api.tl#L2766) 的[结果](../.reference/tdesktop/Telegram/SourceFiles/mtproto/scheme/api.tl#L878)同时带指定会话的数据与公共 `state`。这说明查询可携带同步位置，不能据此推断客户端已取得整个账号的历史或所有分页固定在同一时刻。
 
 ## 10. [messages.sendMessage](https://core.telegram.org/method/messages.sendMessage) · 发送一条消息
 
