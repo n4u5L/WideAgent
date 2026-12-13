@@ -6,6 +6,8 @@ WideHarness 是面向桌面端、Web 和 Android 的多端 Agent 项目。计划
 - **本机共享**：同一台设备上的多个客户端通过 IPC 连接本机服务端。
 - **内嵌运行**：客户端与服务端集成在同一应用中运行。
 
+core 没有双向依赖，它可以被作为库来调用（如python import）
+
 参考代码位于仓库根目录的 `.reference/`。
 
 ## WideHarness 词汇表
