@@ -184,7 +184,7 @@ class HttpOptionsParam(TypedDict, total=False):
     retry_options: HttpRetryOptions | HttpRetryOptionsParam | None
 
 
-HttpOptionsOrDict = HttpOptions | HttpOptionsParam
+HttpOptionsInput = HttpOptions | HttpOptionsParam
 
 
 class HttpResponse(CamelCaseModel):

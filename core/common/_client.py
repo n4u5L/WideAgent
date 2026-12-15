@@ -4,7 +4,7 @@ from typing import Any, Generic, Literal, Self, TypeVar
 
 from ._api_client import HttpClient
 from ._models import construct_model
-from .types import ApiModel, HttpOptionsOrDict
+from .types import ApiModel, HttpOptionsInput
 
 _ClientT = TypeVar("_ClientT", bound=HttpClient)
 _ModelT = TypeVar("_ModelT", bound=ApiModel)
@@ -19,7 +19,7 @@ class _BaseClient(Generic[_ClientT]):
         api_client: _ClientT | None = None,
         *,
         api_key: str | None = None,
-        http_options: HttpOptionsOrDict | None = None,
+        http_options: HttpOptionsInput | None = None,
         _strict_response_validation: bool = False,
     ) -> None:
         """Construct nested responses by default, or validate them with Pydantic.

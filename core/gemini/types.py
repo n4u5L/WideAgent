@@ -14,7 +14,7 @@ from ..common import types as _common
 from ..common.types import CamelCaseModel as _BaseModel
 
 HttpOptions = _common.HttpOptions
-HttpOptionsOrDict = _common.HttpOptionsOrDict
+HttpOptionsInput = _common.HttpOptionsInput
 HttpOptionsParam = _common.HttpOptionsParam
 HttpResponse = _common.HttpResponse
 HttpRetryOptions = _common.HttpRetryOptions
@@ -33,14 +33,16 @@ _OPAQUE_FIELDS = {
 }
 
 
-def _api_fields(value: Any, *, parent: str = "") -> Any:
-    """Convert nested API field names while leaving user payloads untouched."""
+def _api_fields(value: Any, *, parent: str = "", for_history: bool = False) -> Any:
+    """Normalize API fields, keeping models and bytes intact for local history."""
+    if for_history and isinstance(value, (_BaseModel, bytes)):
+        return value
     if isinstance(value, _BaseModel):
-        return value.model_dump(mode="json", by_alias=True, exclude_none=True)
+        return value.model_dump(mode="json", by_alias=True, exclude_unset=True)
     if isinstance(value, bytes):
         return urlsafe_b64encode(value).decode("ascii")
     if isinstance(value, Sequence) and not isinstance(value, str):
-        return [_api_fields(item) for item in value]
+        return [_api_fields(item, for_history=for_history) for item in value]
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
@@ -58,7 +60,7 @@ def _api_fields(value: Any, *, parent: str = "") -> Any:
                 # Already encoded. Match the URL-safe alphabet used for bytes.
                 result[name] = item.replace("+", "-").replace("/", "_")
             else:
-                result[name] = _api_fields(item, parent=name)
+                result[name] = _api_fields(item, parent=name, for_history=for_history)
         return result
     return value
 
@@ -108,27 +110,11 @@ class FunctionCall(_BaseModel):
     args: dict[str, Any] | None = None
 
 
-class FunctionResponseBlob(_BaseModel):
-    """Inline tool output stored as bytes and encoded as base64 in JSON."""
-
-    data: bytes | None = None
-    mime_type: str | None = None
-    display_name: str | None = None
-
-
-class FunctionResponseFileData(_BaseModel):
-    """A file URI supplied as part of a tool result."""
-
-    file_uri: str | None = None
-    mime_type: str | None = None
-    display_name: str | None = None
-
-
 class FunctionResponsePart(_BaseModel):
     """A media attachment in a function response."""
 
-    inline_data: FunctionResponseBlob | None = None
-    file_data: FunctionResponseFileData | None = None
+    inline_data: Blob | None = None
+    file_data: FileData | None = None
     media_processing: MediaProcessing | None = None
     media_resolution: _ApiFields | None = None
     video_metadata: _ApiFields | None = None
@@ -145,9 +131,9 @@ class FunctionResponsePart(_BaseModel):
         display_name: str | None = None,
     ) -> "FunctionResponsePart":
         """Attach raw bytes with a MIME type and optional display name."""
-        blob = FunctionResponseBlob(
-            data=data, mime_type=mime_type, display_name=display_name
-        )
+        blob = Blob(data=data, mime_type=mime_type)
+        if display_name is not None:
+            blob.display_name = display_name
         return cls(inline_data=blob)
 
 
@@ -225,8 +211,8 @@ class FunctionCallParam(TypedDict, total=False):
 
 
 class FunctionResponsePartParam(TypedDict, total=False):
-    inline_data: FunctionResponseBlob | BlobParam | None
-    file_data: FunctionResponseFileData | FileDataParam | None
+    inline_data: Blob | BlobParam | None
+    file_data: FileData | FileDataParam | None
     media_processing: MediaProcessing | str | None
     media_resolution: dict[str, Any] | None
     video_metadata: dict[str, Any] | None
@@ -257,12 +243,10 @@ class ToolResponseParam(TypedDict, total=False):
     response: dict[str, Any] | None
 
 
-class PartParam(TypedDict, total=False):
+class PartParam(FunctionResponsePartParam, total=False):
     text: str | None
     thought: bool | None
     thought_signature: bytes | str | None
-    inline_data: BlobParam | Blob | None
-    file_data: FileDataParam | FileData | None
     function_call: FunctionCallParam | FunctionCall | None
     function_response: FunctionResponseParam | FunctionResponse | None
     executable_code: dict[str, Any] | None
@@ -270,14 +254,8 @@ class PartParam(TypedDict, total=False):
     tool_call: ToolCallParam | ToolCall | None
     tool_response: ToolResponseParam | ToolResponse | None
     part_metadata: dict[str, Any] | None
-    media_resolution: dict[str, Any] | None
-    video_metadata: dict[str, Any] | None
     audio_transcription: dict[str, Any] | None
-    media_processing: MediaProcessing | str | None
     speech_metadata: dict[str, Any] | None
-    document_metadata: dict[str, Any] | None
-    spreadsheet_metadata: dict[str, Any] | None
-    audio_metadata: dict[str, Any] | None
     image_metadata: dict[str, Any] | None
 
 
@@ -286,26 +264,34 @@ class ContentParam(TypedDict, total=False):
     parts: Sequence[PartParam | Part] | None
 
 
-PartUnion = str | Part | FileData | PartParam | FileDataParam
+PartUnion = (
+    str
+    | Part
+    | PartParam
+    | Blob
+    | FileData
+    | FileDataParam
+    | FunctionCall
+    | FunctionResponse
+    | ToolCall
+    | ToolResponse
+)
 ContentUnion = Content | ContentParam | PartUnion | Sequence[PartUnion]
 ContentListUnion = ContentUnion | Sequence[ContentUnion]
-PartUnionDict = PartUnion
-ContentUnionDict = ContentUnion
-ContentListUnionDict = ContentListUnion
 
 
-class ThinkingConfig(TypedDict, total=False):
+class ThinkingConfigParam(TypedDict, total=False):
     include_thoughts: bool | None
     thinking_budget: int | None
     thinking_level: str | None
 
 
-class SafetySetting(TypedDict, total=False):
+class SafetySettingParam(TypedDict, total=False):
     category: str | None
     threshold: str | None
 
 
-class FunctionDeclaration(TypedDict, total=False):
+class FunctionDeclarationParam(TypedDict, total=False):
     name: str | None
     description: str | None
     parameters: dict[str, Any] | None
@@ -315,8 +301,8 @@ class FunctionDeclaration(TypedDict, total=False):
     behavior: str | None
 
 
-class Tool(TypedDict, total=False):
-    function_declarations: list[FunctionDeclaration] | None
+class ToolParam(TypedDict, total=False):
+    function_declarations: list[FunctionDeclarationParam] | None
     code_execution: dict[str, Any] | None
     google_search: dict[str, Any] | None
     google_search_retrieval: dict[str, Any] | None
@@ -327,7 +313,7 @@ class Tool(TypedDict, total=False):
     mcp_servers: list[dict[str, Any]] | None
 
 
-class FunctionCallingConfig(TypedDict, total=False):
+class FunctionCallingConfigParam(TypedDict, total=False):
     mode: str | None
     allowed_function_names: list[str] | None
 
@@ -343,31 +329,31 @@ class AutomaticFunctionCallingConfig(TypedDict, total=False):
     ignore_call_history: bool | None
 
 
-class ToolConfig(TypedDict, total=False):
-    function_calling_config: FunctionCallingConfig | None
+class ToolConfigParam(TypedDict, total=False):
+    function_calling_config: FunctionCallingConfigParam | None
     retrieval_config: dict[str, Any] | None
     include_server_side_tool_invocations: bool | None
 
 
-class ImageConfig(TypedDict, total=False):
+class ImageConfigParam(TypedDict, total=False):
     aspect_ratio: str | None
     image_size: str | None
     background: str | None
     task: str | None
 
 
-class GenerateContentConfig(TypedDict, total=False):
+class GenerateContentParams(TypedDict, total=False):
     """Generation settings, request-level fields and local client options."""
 
-    http_options: HttpOptionsOrDict | None
+    http_options: HttpOptionsInput | None
     should_return_http_response: bool | None
     automatic_function_calling: AutomaticFunctionCallingConfig | None
     automatic_continuation: bool | None
 
     system_instruction: ContentUnion | None
-    safety_settings: list[SafetySetting] | None
-    tools: list[Tool | Callable[..., Any]] | None
-    tool_config: ToolConfig | None
+    safety_settings: list[SafetySettingParam] | None
+    tools: list[ToolParam | Callable[..., Any]] | None
+    tool_config: ToolConfigParam | None
     labels: dict[str, str] | None
     cached_content: str | None
     service_tier: str | None
@@ -392,20 +378,14 @@ class GenerateContentConfig(TypedDict, total=False):
     response_modalities: list[str] | None
     media_resolution: str | None
     speech_config: str | dict[str, Any] | None
-    thinking_config: ThinkingConfig | None
-    image_config: ImageConfig | None
+    thinking_config: ThinkingConfigParam | None
+    image_config: ImageConfigParam | None
     enable_enhanced_civic_answers: bool | None
     audio_transcription_config: dict[str, Any] | None
 
 
-GenerateContentConfigOrDict = GenerateContentConfig
-
-
-class GetModelConfig(TypedDict, total=False):
-    http_options: HttpOptionsOrDict | None
-
-
-GetModelConfigOrDict = GetModelConfig
+class GetModelParams(TypedDict, total=False):
+    http_options: HttpOptionsInput | None
 
 
 class TunedModelInfo(_BaseModel):
@@ -434,17 +414,14 @@ class Model(_BaseModel):
     thinking: bool | None = None
 
 
-class ListModelsConfig(TypedDict, total=False):
+class ListModelsParams(TypedDict, total=False):
     """Select base models by default, or tuned models with query_base=False."""
 
-    http_options: HttpOptionsOrDict | None
+    http_options: HttpOptionsInput | None
     page_size: int | None
     page_token: str | None
     filter: str | None
     query_base: bool | None
-
-
-ListModelsConfigOrDict = ListModelsConfig
 
 
 class ListModelsResponse(_BaseModel):
@@ -453,16 +430,13 @@ class ListModelsResponse(_BaseModel):
     models: list[Model] = Field(default_factory=list)
 
 
-class CountTokensConfig(TypedDict, total=False):
+class CountTokensParams(TypedDict, total=False):
     """Token counting options. The Gemini Developer API supports HTTP overrides only."""
 
-    http_options: HttpOptionsOrDict | None
+    http_options: HttpOptionsInput | None
     system_instruction: ContentUnion | None
-    tools: list[Tool] | None
+    tools: list[ToolParam] | None
     generation_config: dict[str, Any] | None
-
-
-CountTokensConfigOrDict = CountTokensConfig
 
 
 class CountTokensResponse(_BaseModel):

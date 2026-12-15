@@ -51,19 +51,19 @@ class Client(_client.SyncClient[BaseApiClient]):
     _api_client_type = BaseApiClient
 
     def get(
-        self, *, model: str, config: types.GetModelConfig | None = None
+        self, *, model: str, params: types.GetModelParams | None = None
     ) -> types.Model:
         """Fetch metadata for one model by ID."""
-        path, options = _requests.prepare_get_model(model, config)
+        path, options = _requests.prepare_get_model(model, params)
         response = self._api_client.request("get", path, {}, options)
         return _decode_response(self, response, types.Model)
 
     def list(
-        self, *, config: types.ListModelsConfig | None = None
+        self, *, params: types.ListModelsParams | None = None
     ) -> types.ListModelsResponse:
         """Fetch a standard model list or Codex catalog in one request."""
-        path, params, options = _requests.prepare_list_models(config)
-        response = self._api_client.request("get", path, {}, options, params=params)
+        path, query, options = _requests.prepare_list_models(params)
+        response = self._api_client.request("get", path, {}, options, params=query)
         return _decode_response(self, response, _LIST_RESPONSE)
 
     def count_tokens(
@@ -71,10 +71,10 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         input: types.ResponseInput,
-        config: types.CountTokensConfig | None = None,
+        params: types.CountTokensParams | None = None,
     ) -> types.CountTokensResponse:
         """Count input tokens for a Responses API request."""
-        path, request, options = _requests.prepare_count_tokens(model, input, config)
+        path, request, options = _requests.prepare_count_tokens(model, input, params)
         response = self._api_client.request("post", path, request, options)
         return _decode_response(self, response, types.CountTokensResponse)
 
@@ -84,7 +84,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfig | None = None,
+        params: types.ResponseCreateParams | None = None,
         stream: Literal[False] = False,
     ) -> types.Response: ...
 
@@ -94,7 +94,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfig | None = None,
+        params: types.ResponseCreateParams | None = None,
         stream: Literal[True],
     ) -> Generator[types.ResponseStreamEvent, None, None]: ...
 
@@ -103,11 +103,15 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfig | None = None,
+        params: types.ResponseCreateParams | None = None,
         stream: bool = False,
     ) -> types.Response | Generator[types.ResponseStreamEvent, None, None]:
-        """Create a response or stream named Responses API events."""
-        request = _requests.prepare_create_response(model, input, config, stream=stream)
+        """Create a response or stream named Responses API events.
+
+        Input can combine handwritten items and previous response.output items.
+        When replaying a stream, use the completed items from the final response.
+        """
+        request = _requests.prepare_create_response(model, input, params, stream=stream)
         if stream:
             return self._stream(request, types.ResponseStreamEvent)
         response = self._api_client.request("post", *request)
@@ -119,7 +123,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfig | None = None,
+        params: types.ChatCompletionCreateParams | None = None,
         stream: Literal[False] = False,
     ) -> types.ChatCompletion: ...
 
@@ -129,7 +133,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfig | None = None,
+        params: types.ChatCompletionCreateParams | None = None,
         stream: Literal[True],
     ) -> Generator[types.ChatCompletionChunk, None, None]: ...
 
@@ -138,12 +142,15 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfig | None = None,
+        params: types.ChatCompletionCreateParams | None = None,
         stream: bool = False,
     ) -> types.ChatCompletion | Generator[types.ChatCompletionChunk, None, None]:
-        """Create a chat completion or stream incremental choice deltas."""
+        """Create a chat completion or stream incremental choice deltas.
+
+        A previous choice.message can be passed alongside message dictionaries.
+        """
         request = _requests.prepare_create_chat_completion(
-            model, messages, config, stream=stream
+            model, messages, params, stream=stream
         )
         if stream:
             return self._stream(request, types.ChatCompletionChunk)
@@ -165,20 +172,20 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
     _api_client_type = BaseApiClient
 
     async def get(
-        self, *, model: str, config: types.GetModelConfig | None = None
+        self, *, model: str, params: types.GetModelParams | None = None
     ) -> types.Model:
         """Fetch metadata for one model by ID."""
-        path, options = _requests.prepare_get_model(model, config)
+        path, options = _requests.prepare_get_model(model, params)
         response = await self._api_client.async_request("get", path, {}, options)
         return _decode_response(self, response, types.Model)
 
     async def list(
-        self, *, config: types.ListModelsConfig | None = None
+        self, *, params: types.ListModelsParams | None = None
     ) -> types.ListModelsResponse:
         """Fetch a standard model list or Codex catalog in one request."""
-        path, params, options = _requests.prepare_list_models(config)
+        path, query, options = _requests.prepare_list_models(params)
         response = await self._api_client.async_request(
-            "get", path, {}, options, params=params
+            "get", path, {}, options, params=query
         )
         return _decode_response(self, response, _LIST_RESPONSE)
 
@@ -187,10 +194,10 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         input: types.ResponseInput,
-        config: types.CountTokensConfig | None = None,
+        params: types.CountTokensParams | None = None,
     ) -> types.CountTokensResponse:
         """Count input tokens for a Responses API request."""
-        path, request, options = _requests.prepare_count_tokens(model, input, config)
+        path, request, options = _requests.prepare_count_tokens(model, input, params)
         response = await self._api_client.async_request("post", path, request, options)
         return _decode_response(self, response, types.CountTokensResponse)
 
@@ -200,7 +207,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfig | None = None,
+        params: types.ResponseCreateParams | None = None,
         stream: Literal[False] = False,
     ) -> types.Response: ...
 
@@ -210,7 +217,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfig | None = None,
+        params: types.ResponseCreateParams | None = None,
         stream: Literal[True],
     ) -> AsyncGenerator[types.ResponseStreamEvent, None]: ...
 
@@ -219,11 +226,15 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfig | None = None,
+        params: types.ResponseCreateParams | None = None,
         stream: bool = False,
     ) -> types.Response | AsyncGenerator[types.ResponseStreamEvent, None]:
-        """Create a response or stream named Responses API events."""
-        request = _requests.prepare_create_response(model, input, config, stream=stream)
+        """Create a response or stream named Responses API events.
+
+        Input can combine handwritten items and previous response.output items.
+        When replaying a stream, use the completed items from the final response.
+        """
+        request = _requests.prepare_create_response(model, input, params, stream=stream)
         if stream:
             return self._stream(request, types.ResponseStreamEvent)
         response = await self._api_client.async_request("post", *request)
@@ -235,7 +246,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfig | None = None,
+        params: types.ChatCompletionCreateParams | None = None,
         stream: Literal[False] = False,
     ) -> types.ChatCompletion: ...
 
@@ -245,7 +256,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfig | None = None,
+        params: types.ChatCompletionCreateParams | None = None,
         stream: Literal[True],
     ) -> AsyncGenerator[types.ChatCompletionChunk, None]: ...
 
@@ -254,12 +265,15 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfig | None = None,
+        params: types.ChatCompletionCreateParams | None = None,
         stream: bool = False,
     ) -> types.ChatCompletion | AsyncGenerator[types.ChatCompletionChunk, None]:
-        """Create a chat completion or stream incremental choice deltas."""
+        """Create a chat completion or stream incremental choice deltas.
+
+        A previous choice.message can be passed alongside message dictionaries.
+        """
         request = _requests.prepare_create_chat_completion(
-            model, messages, config, stream=stream
+            model, messages, params, stream=stream
         )
         if stream:
             return self._stream(request, types.ChatCompletionChunk)

@@ -11,7 +11,7 @@ from ._streaming import EventStream
 from .types import (
     ApiModel,
     HttpOptions,
-    HttpOptionsOrDict,
+    HttpOptionsInput,
     HttpResponse,
     HttpRetryOptions,
     _decode_dot_segment,
@@ -104,7 +104,7 @@ class HttpClient:
     def __init__(
         self,
         api_key: str | None = None,
-        http_options: HttpOptionsOrDict | None = None,
+        http_options: HttpOptionsInput | None = None,
         *,
         _mode: Literal["sync", "async", "both"] = "both",
     ) -> None:
@@ -187,7 +187,7 @@ class HttpClient:
             prefix = f"{prefix}/{version}"
         return f"{prefix}/{path}" if path else prefix
 
-    def _request_options(self, overrides: HttpOptionsOrDict | None) -> HttpOptions:
+    def _request_options(self, overrides: HttpOptionsInput | None) -> HttpOptions:
         """Merge only request overrides and keep the client's defaults intact."""
         defaults = self._http_options
         if overrides is None:
@@ -224,7 +224,7 @@ class HttpClient:
         method: str,
         path: str,
         data: _Body,
-        overrides: HttpOptionsOrDict | None,
+        overrides: HttpOptionsInput | None,
         params: _Params,
     ) -> tuple[_BuildRequest, HttpRetryOptions | None]:
         """Validate now, then build once using the sending client's defaults."""
@@ -299,7 +299,7 @@ class HttpClient:
         http_method: str,
         path: str,
         request_dict: _Body,
-        http_options: HttpOptionsOrDict | None = None,
+        http_options: HttpOptionsInput | None = None,
         *,
         params: _Params = None,
     ) -> HttpResponse:
@@ -315,7 +315,7 @@ class HttpClient:
         http_method: str,
         path: str,
         request_dict: _Body,
-        http_options: HttpOptionsOrDict | None = None,
+        http_options: HttpOptionsInput | None = None,
         *,
         params: _Params = None,
     ) -> HttpResponse:
@@ -330,7 +330,7 @@ class HttpClient:
         http_method: str,
         path: str,
         request_dict: _Body,
-        http_options: HttpOptionsOrDict | None = None,
+        http_options: HttpOptionsInput | None = None,
         *,
         params: _Params = None,
     ) -> Generator[HttpResponse, None, None]:
@@ -346,7 +346,7 @@ class HttpClient:
         http_method: str,
         path: str,
         request_dict: _Body,
-        http_options: HttpOptionsOrDict | None = None,
+        http_options: HttpOptionsInput | None = None,
         *,
         params: _Params = None,
     ) -> AsyncGenerator[HttpResponse, None]:

@@ -30,10 +30,10 @@ def _function_adapter(
 
 
 def prepare(
-    config: types.GenerateContentConfig | None, *, allow_async: bool = False
+    params: types.GenerateContentParams | None, *, allow_async: bool = False
 ) -> tuple[int, dict[str, TypeAdapter[Any]]] | None:
     """Return the turn limit and registered functions, or None for manual use."""
-    options = config.get("automatic_function_calling") if config else None
+    options = params.get("automatic_function_calling") if params else None
     limit = options.get("maximum_remote_calls") if options else None
     if limit is None:
         limit = types.DEFAULT_MAX_REMOTE_CALLS
@@ -43,7 +43,7 @@ def prepare(
     if options and options.get("disable"):
         return None
 
-    tools = (config.get("tools") if config else None) or []
+    tools = (params.get("tools") if params else None) or []
     manual = [
         i
         for i, tool in enumerate(tools)
@@ -76,6 +76,13 @@ def _normalize_numbers(value: Any) -> Any:
     return value
 
 
+def _reply(call: types.FunctionCall, payload: dict[str, Any]) -> types.Part:
+    reply = types.FunctionResponse(name=call.name, response=payload)
+    if call.id is not None:
+        reply.id = call.id
+    return types.Part(function_response=reply)
+
+
 def response_parts(
     calls: list[types.FunctionCall], functions: _FunctionMap
 ) -> list[types.Part]:
@@ -93,8 +100,7 @@ def response_parts(
             payload = {"result": result}
         except Exception as exc:
             payload = {"error": str(exc)}
-        reply = types.FunctionResponse(id=call.id, name=call.name, response=payload)
-        parts.append(types.Part(function_response=reply))
+        parts.append(_reply(call, payload))
     return parts
 
 
@@ -128,6 +134,5 @@ async def get_function_response_parts_async(
             payload = {"result": result}
         except Exception as exc:
             payload = {"error": str(exc)}
-        reply = types.FunctionResponse(id=call.id, name=call.name, response=payload)
-        parts.append(types.Part(function_response=reply))
+        parts.append(_reply(call, payload))
     return parts

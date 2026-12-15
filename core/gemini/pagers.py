@@ -16,20 +16,20 @@ class _BasePager(Generic[_T]):
         name: str,
         request: Callable[..., Any],
         response: types.ListModelsResponse,
-        config: types.ListModelsConfig,
+        params: types.ListModelsParams,
     ) -> None:
         self.name = name
         self._request = request
-        self.config = config.copy()
+        self.params = params.copy()
         self.page: list[_T]
         self._set_page(response)
-        size = self.config.get("page_size")
+        size = self.params.get("page_size")
         self.page_size = len(self.page) if size is None else size
 
     def _set_page(self, response: types.ListModelsResponse) -> None:
         self.page = getattr(response, self.name) or []
         self.http_response = response.http_response
-        self.config["page_token"] = response.next_page_token
+        self.params["page_token"] = response.next_page_token
         self._index = 0
 
     def __len__(self) -> int:
@@ -51,16 +51,16 @@ class Pager(_BasePager[_T]):
 
     def __next__(self) -> _T:
         while self._index >= len(self.page):
-            if not self.config["page_token"]:
+            if not self.params["page_token"]:
                 raise StopIteration
             self.next_page()
         return self._next_item()
 
     def next_page(self) -> list[_T]:
         """Fetch exactly one page, raising IndexError after the final page."""
-        if not self.config["page_token"]:
+        if not self.params["page_token"]:
             raise IndexError("No more pages to fetch.")
-        self._set_page(self._request(config=self.config))
+        self._set_page(self._request(params=self.params))
         return self.page
 
 
@@ -71,14 +71,14 @@ class AsyncPager(_BasePager[_T]):
 
     async def __anext__(self) -> _T:
         while self._index >= len(self.page):
-            if not self.config["page_token"]:
+            if not self.params["page_token"]:
                 raise StopAsyncIteration
             await self.next_page()
         return self._next_item()
 
     async def next_page(self) -> list[_T]:
         """Fetch exactly one page, raising IndexError after the final page."""
-        if not self.config["page_token"]:
+        if not self.params["page_token"]:
             raise IndexError("No more pages to fetch.")
-        self._set_page(await self._request(config=self.config))
+        self._set_page(await self._request(params=self.params))
         return self.page

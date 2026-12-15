@@ -15,7 +15,7 @@ from ._api_client import BaseApiClient
 from .pagers import AsyncPager, Pager
 
 _Contents = types.ContentListUnion
-_Config = types.GenerateContentConfig | None
+_Params = types.GenerateContentParams | None
 _Response = types.GenerateContentResponse
 _ResponseT = TypeVar(
     "_ResponseT",
@@ -57,10 +57,10 @@ def _decode_response(
     client: _client._BaseClient[BaseApiClient],
     response: types.HttpResponse,
     result_type: type[_ResponseT],
-    config: types.GenerateContentConfig | None = None,
+    params: types.GenerateContentParams | None = None,
 ) -> _ResponseT:
     """Verify the final result, including structured output or the raw response."""
-    if config and config.get("should_return_http_response"):
+    if params and params.get("should_return_http_response"):
         result = client._process_response_data(result_type, {"http_response": response})
     else:
         data = json.loads(response.body or "")
@@ -72,19 +72,19 @@ def _decode_response(
         if not isinstance(result, types.Model):
             result.http_response = types.HttpResponse(headers=response.headers)
         if isinstance(result, types.GenerateContentResponse):
-            result.parsed = _parse_structured_output(result, config)
+            result.parsed = _parse_structured_output(result, params)
     client._api_client._verify_response(result)
     return result
 
 
 def _parse_structured_output(
-    response: types.GenerateContentResponse, config: types.GenerateContentConfig | None
+    response: types.GenerateContentResponse, params: types.GenerateContentParams | None
 ) -> Any:
-    if config is None:
+    if params is None:
         return None
-    schema = config.get("response_schema")
+    schema = params.get("response_schema")
     if schema is None:
-        schema = config.get("response_json_schema")
+        schema = params.get("response_json_schema")
     if schema is None:
         return None
 
@@ -109,8 +109,8 @@ def _parse_structured_output(
 class _ContentContinuation:
     """Combine complete responses and prepare the next request, if needed."""
 
-    def __init__(self, config: types.GenerateContentConfig | None) -> None:
-        self.config = config
+    def __init__(self, params: types.GenerateContentParams | None) -> None:
+        self.params = params
         self.result: types.GenerateContentResponse | None = None
 
     def observe(self, response: types.GenerateContentResponse) -> bool:
@@ -119,17 +119,17 @@ class _ContentContinuation:
             self.result = response
         else:
             self.result = _continuation.merge_responses(self.result, response)
-        if self.config and self.config.get("automatic_continuation") is False:
+        if self.params and self.params.get("automatic_continuation") is False:
             return False
 
         token = _continuation.next_token(response)
         if token:
-            self.config = {**(self.config or {}), "continuation_token": token}
+            self.params = {**(self.params or {}), "continuation_token": token}
             return True
 
         # A JSON value can span multiple continuation responses.
         if resumed:
-            self.result.parsed = _parse_structured_output(self.result, self.config)
+            self.result.parsed = _parse_structured_output(self.result, self.params)
         return False
 
 
@@ -139,40 +139,40 @@ class Client(_client.SyncClient[BaseApiClient]):
     _api_client_type = BaseApiClient
 
     def get(
-        self, *, model: str, config: types.GetModelConfig | None = None
+        self, *, model: str, params: types.GetModelParams | None = None
     ) -> types.Model:
         """Fetch metadata for a base or tuned model."""
-        path, options = _requests.prepare_get_model(model, config)
+        path, options = _requests.prepare_get_model(model, params)
         response = self._api_client.request("get", path, {}, options)
         return _decode_response(self, response, types.Model)
 
     def _list(
-        self, *, config: types.ListModelsConfig | None = None
+        self, *, params: types.ListModelsParams | None = None
     ) -> types.ListModelsResponse:
         """Fetch a single page of models."""
-        config = config or {}
-        path, params = _requests.prepare_list_models(config)
+        params = params or {}
+        path, query = _requests.prepare_list_models(params)
         response = self._api_client.request(
-            "get", path, {}, config.get("http_options"), params=params
+            "get", path, {}, params.get("http_options"), params=query
         )
         return _decode_response(self, response, types.ListModelsResponse)
 
     def list(
-        self, *, config: types.ListModelsConfig | None = None
+        self, *, params: types.ListModelsParams | None = None
     ) -> Pager[types.Model]:
         """Fetch the first page and load subsequent pages during iteration."""
-        config = _requests.list_config(config)
-        return Pager("models", self._list, self._list(config=config), config)
+        params = _requests.list_params(params)
+        return Pager("models", self._list, self._list(params=params), params)
 
     def count_tokens(
         self,
         *,
         model: str,
         contents: _Contents,
-        config: types.CountTokensConfig | None = None,
+        params: types.CountTokensParams | None = None,
     ) -> types.CountTokensResponse:
         """Count text and multimodal input tokens using the model's countTokens API."""
-        path, request, options = _requests.prepare_count_tokens(model, contents, config)
+        path, request, options = _requests.prepare_count_tokens(model, contents, params)
         response = self._api_client.request("post", path, request, options)
         return _decode_response(self, response, types.CountTokensResponse)
 
@@ -182,7 +182,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
         stream: Literal[False] = False,
     ) -> _Response: ...
 
@@ -192,7 +192,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
         stream: Literal[True],
     ) -> Iterator[_Response]: ...
 
@@ -201,28 +201,29 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
         stream: bool = False,
     ) -> _Response | Iterator[_Response]:
         """Generate a response or iterate over chunks with stream=True.
 
-        Continuations and registered Python tools run automatically by default.
+        Pass a previous candidate.content directly to keep message boundaries
+        and thought signatures. Continuations and Python tools run automatically.
         Set automatic_function_calling.disable to handle tool calls manually.
         """
         if stream:
-            return self._create_stream(model=model, contents=contents, config=config)
-        config = _requests.content_config(config)
-        automatic = _function_calling.prepare(config)
+            return self._create_stream(model=model, contents=contents, params=params)
+        params = _requests.content_params(params)
+        automatic = _function_calling.prepare(params)
         if automatic is None:
             return self._generate_content_with_continuation(
-                model=model, contents=contents, config=config
+                model=model, contents=contents, params=params
             )
 
         remaining, functions = automatic
         history: list[types.Content] = []
         while True:
             response = self._generate_content_with_continuation(
-                model=model, contents=history or contents, config=config
+                model=model, contents=history or contents, params=params
             )
             remaining -= 1
             # Never run a tool if there is no model call left to submit its result.
@@ -235,11 +236,11 @@ class Client(_client.SyncClient[BaseApiClient]):
             if not replies:
                 break
 
-            history, config = _requests.function_followup(
-                contents, history, [model_turn], replies, config
+            history, params = _requests.function_followup(
+                contents, history, [model_turn], replies, params
             )
 
-        options = config.get("automatic_function_calling") if config else None
+        options = params.get("automatic_function_calling") if params else None
         if not options or not options.get("ignore_call_history"):
             response.automatic_function_calling_history = history
         return response
@@ -249,7 +250,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
     ) -> Iterator[types.GenerateContentResponse]:
         """Stream model events across continuations and Python tool calls.
 
@@ -257,16 +258,16 @@ class Client(_client.SyncClient[BaseApiClient]):
         together at the end of the turn. Set automatic_function_calling.disable
         to handle calls manually.
         """
-        config = _requests.content_config(config)
-        automatic = _function_calling.prepare(config)
+        params = _requests.content_params(params)
+        automatic = _function_calling.prepare(params)
         if automatic is None or not automatic[1]:
             yield from self._generate_content_stream_with_continuation(
-                model=model, contents=contents, config=config
+                model=model, contents=contents, params=params
             )
             return
 
         remaining, functions = automatic
-        options = config.get("automatic_function_calling") if config else None
+        options = params.get("automatic_function_calling") if params else None
         include_history = not options or not options.get("ignore_call_history")
         history: list[types.Content] = []
         while remaining:
@@ -274,7 +275,7 @@ class Client(_client.SyncClient[BaseApiClient]):
             model_output: list[types.Content] = []
             replies: list[types.Part] = []
             stream = self._generate_content_stream_with_continuation(
-                model=model, contents=history or contents, config=config
+                model=model, contents=history or contents, params=params
             )
             with closing(stream):
                 for chunk in stream:
@@ -295,8 +296,8 @@ class Client(_client.SyncClient[BaseApiClient]):
 
             if not replies:
                 return
-            history, config = _requests.function_followup(
-                contents, history, model_output, replies, config
+            history, params = _requests.function_followup(
+                contents, history, model_output, replies, params
             )
 
     def _generate_content(
@@ -304,25 +305,25 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
     ) -> types.GenerateContentResponse:
         """Send a single non-streaming generateContent request."""
         path, request, options = _requests.prepare_create(
-            model, contents, config, stream=False
+            model, contents, params, stream=False
         )
         response = self._api_client.request("post", path, request, options)
-        return _decode_response(self, response, _Response, config)
+        return _decode_response(self, response, _Response, params)
 
     def _generate_content_stream(
         self,
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
     ) -> Generator[_Response, None, None]:
         """Yield each event from a single streamGenerateContent request."""
         path, request, options = _requests.prepare_create(
-            model, contents, config, stream=True
+            model, contents, params, stream=True
         )
         responses = self._api_client.request_streamed(
             "post", path, request, options, params={"alt": "sse"}
@@ -330,7 +331,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         # A caller-supplied replay client may return a plain iterator.
         try:
             for response in responses:
-                yield _decode_response(self, response, _Response, config)
+                yield _decode_response(self, response, _Response, params)
         finally:
             if close := getattr(responses, "close", None):
                 close()
@@ -340,13 +341,13 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
     ) -> types.GenerateContentResponse:
         """Follow continuation tokens by default and return one combined response."""
-        state = _ContentContinuation(config)
+        state = _ContentContinuation(params)
         while True:
             response = self._generate_content(
-                model=model, contents=contents, config=state.config
+                model=model, contents=contents, params=state.params
             )
             if not state.observe(response):
                 assert state.result is not None
@@ -357,16 +358,16 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
     ) -> Generator[_Response, None, None]:
         """Stream events across requests, resuming from the latest checkpoint."""
-        state = _continuation.StreamContinuation(config)
+        state = _continuation.StreamContinuation(params)
         while True:
-            call_config = state.start_hop()
+            call_params = state.start_hop()
             error = None
             try:
                 stream = self._generate_content_stream(
-                    model=model, contents=contents, config=call_config
+                    model=model, contents=contents, params=call_params
                 )
                 with closing(stream):
                     for chunk in stream:
@@ -383,41 +384,41 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
     _api_client_type = BaseApiClient
 
     async def get(
-        self, *, model: str, config: types.GetModelConfig | None = None
+        self, *, model: str, params: types.GetModelParams | None = None
     ) -> types.Model:
         """Fetch metadata for a base or tuned model."""
-        path, options = _requests.prepare_get_model(model, config)
+        path, options = _requests.prepare_get_model(model, params)
         response = await self._api_client.async_request("get", path, {}, options)
         return _decode_response(self, response, types.Model)
 
     async def _list(
-        self, *, config: types.ListModelsConfig | None = None
+        self, *, params: types.ListModelsParams | None = None
     ) -> types.ListModelsResponse:
         """Fetch a single page of models."""
-        config = config or {}
-        path, params = _requests.prepare_list_models(config)
+        params = params or {}
+        path, query = _requests.prepare_list_models(params)
         response = await self._api_client.async_request(
-            "get", path, {}, config.get("http_options"), params=params
+            "get", path, {}, params.get("http_options"), params=query
         )
         return _decode_response(self, response, types.ListModelsResponse)
 
     async def list(
-        self, *, config: types.ListModelsConfig | None = None
+        self, *, params: types.ListModelsParams | None = None
     ) -> AsyncPager[types.Model]:
         """Fetch the first page and load subsequent pages during async iteration."""
-        config = _requests.list_config(config)
-        first = await self._list(config=config)
-        return AsyncPager("models", self._list, first, config)
+        params = _requests.list_params(params)
+        first = await self._list(params=params)
+        return AsyncPager("models", self._list, first, params)
 
     async def count_tokens(
         self,
         *,
         model: str,
         contents: _Contents,
-        config: types.CountTokensConfig | None = None,
+        params: types.CountTokensParams | None = None,
     ) -> types.CountTokensResponse:
         """Count text and multimodal input tokens using the model's countTokens API."""
-        path, request, options = _requests.prepare_count_tokens(model, contents, config)
+        path, request, options = _requests.prepare_count_tokens(model, contents, params)
         response = await self._api_client.async_request("post", path, request, options)
         return _decode_response(self, response, types.CountTokensResponse)
 
@@ -427,7 +428,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
         stream: Literal[False] = False,
     ) -> _Response: ...
 
@@ -437,7 +438,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
         stream: Literal[True],
     ) -> AsyncGenerator[_Response, None]: ...
 
@@ -446,28 +447,29 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
         stream: bool = False,
     ) -> _Response | AsyncGenerator[_Response, None]:
         """Await a response or an async iterator of chunks with stream=True.
 
-        Continuations and registered Python tools run automatically by default.
+        Pass a previous candidate.content directly to keep message boundaries
+        and thought signatures. Continuations and Python tools run automatically.
         Set automatic_function_calling.disable to handle tool calls manually.
         """
-        config = _requests.content_config(config)
+        params = _requests.content_params(params)
         if stream:
-            return self._create_stream(model=model, contents=contents, config=config)
-        automatic = _function_calling.prepare(config, allow_async=True)
+            return self._create_stream(model=model, contents=contents, params=params)
+        automatic = _function_calling.prepare(params, allow_async=True)
         if automatic is None:
             return await self._generate_content_with_continuation(
-                model=model, contents=contents, config=config
+                model=model, contents=contents, params=params
             )
 
         remaining, functions = automatic
         history: list[types.Content] = []
         while True:
             response = await self._generate_content_with_continuation(
-                model=model, contents=history or contents, config=config
+                model=model, contents=history or contents, params=params
             )
             remaining -= 1
             if not remaining or not functions:
@@ -480,11 +482,11 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
             )
             if not replies:
                 break
-            history, config = _requests.function_followup(
-                contents, history, [model_turn], replies, config
+            history, params = _requests.function_followup(
+                contents, history, [model_turn], replies, params
             )
 
-        options = config.get("automatic_function_calling") if config else None
+        options = params.get("automatic_function_calling") if params else None
         if not options or not options.get("ignore_call_history"):
             response.automatic_function_calling_history = history
         return response
@@ -494,26 +496,26 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: types.GenerateContentConfig | None,
+        params: types.GenerateContentParams | None,
     ) -> AsyncGenerator[types.GenerateContentResponse, None]:
-        automatic = _function_calling.prepare(config, allow_async=True)
+        automatic = _function_calling.prepare(params, allow_async=True)
         if automatic is None or not automatic[1]:
             return self._generate_content_stream_with_continuation(
-                model=model, contents=contents, config=config
+                model=model, contents=contents, params=params
             )
 
         limit, functions = automatic
-        options = config.get("automatic_function_calling") if config else None
+        options = params.get("automatic_function_calling") if params else None
         include_history = not options or not options.get("ignore_call_history")
 
         async def events() -> AsyncGenerator[types.GenerateContentResponse, None]:
-            call_config = config
+            call_params = params
             history: list[types.Content] = []
             for remaining in reversed(range(limit)):
                 model_output: list[types.Content] = []
                 replies: list[types.Part] = []
                 stream = self._generate_content_stream_with_continuation(
-                    model=model, contents=history or contents, config=call_config
+                    model=model, contents=history or contents, params=call_params
                 )
                 async with aclosing(stream):
                     async for chunk in stream:
@@ -532,8 +534,8 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
 
                 if not replies:
                     return
-                history, call_config = _requests.function_followup(
-                    contents, history, model_output, replies, call_config
+                history, call_params = _requests.function_followup(
+                    contents, history, model_output, replies, call_params
                 )
 
         return events()
@@ -543,23 +545,23 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
     ) -> types.GenerateContentResponse:
         path, request, options = _requests.prepare_create(
-            model, contents, config, stream=False
+            model, contents, params, stream=False
         )
         response = await self._api_client.async_request("post", path, request, options)
-        return _decode_response(self, response, _Response, config)
+        return _decode_response(self, response, _Response, params)
 
     async def _generate_content_stream(
         self,
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
     ) -> AsyncGenerator[types.GenerateContentResponse, None]:
         path, request, options = _requests.prepare_create(
-            model, contents, config, stream=True
+            model, contents, params, stream=True
         )
         responses = await self._api_client.async_request_streamed(
             "post", path, request, options, params={"alt": "sse"}
@@ -567,19 +569,19 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
 
         async with aclosing(responses):
             async for response in responses:
-                yield _decode_response(self, response, _Response, config)
+                yield _decode_response(self, response, _Response, params)
 
     async def _generate_content_with_continuation(
         self,
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
     ) -> types.GenerateContentResponse:
-        state = _ContentContinuation(config)
+        state = _ContentContinuation(params)
         while True:
             response = await self._generate_content(
-                model=model, contents=contents, config=state.config
+                model=model, contents=contents, params=state.params
             )
             if not state.observe(response):
                 assert state.result is not None
@@ -590,15 +592,15 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        config: _Config = None,
+        params: _Params = None,
     ) -> AsyncGenerator[types.GenerateContentResponse, None]:
-        state = _continuation.StreamContinuation(config)
+        state = _continuation.StreamContinuation(params)
         while True:
-            call_config = state.start_hop()
+            call_params = state.start_hop()
             error = None
             try:
                 stream = self._generate_content_stream(
-                    model=model, contents=contents, config=call_config
+                    model=model, contents=contents, params=call_params
                 )
                 async with aclosing(stream):
                     async for chunk in stream:

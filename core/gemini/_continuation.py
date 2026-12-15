@@ -162,21 +162,21 @@ class _StreamHop:
 class StreamContinuation:
     """Track checkpoints and usage without buffering streamed content."""
 
-    def __init__(self, config: types.GenerateContentConfig | None) -> None:
-        self._config = config
+    def __init__(self, params: types.GenerateContentParams | None) -> None:
+        self._params = params
         self._enabled = (
-            config is None or config.get("automatic_continuation") is not False
+            params is None or params.get("automatic_continuation") is not False
         )
         self._resume_token: bytes | None = None
         self._previous_usage: types.GenerateContentResponseUsageMetadata | None = None
         self._reconnects = 0
         self._last_error: Exception | None = None
 
-    def start_hop(self) -> types.GenerateContentConfig | None:
+    def start_hop(self) -> types.GenerateContentParams | None:
         self._hop = _StreamHop()
         if self._resume_token is None:
-            return self._config
-        return {**(self._config or {}), "continuation_token": self._resume_token}
+            return self._params
+        return {**(self._params or {}), "continuation_token": self._resume_token}
 
     def observe(
         self, chunk: types.GenerateContentResponse
