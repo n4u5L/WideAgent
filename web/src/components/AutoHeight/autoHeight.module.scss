@@ -1,0 +1,11 @@
+@use '../../scss/mixins/animationLevel' as *;
+
+.outer {
+  &.hasTransition {
+    @include animation-level-global(1) {
+      transition: height 200ms ease;
+    }
+  }
+
+  &.overflowHidden { overflow: hidden; }
+}

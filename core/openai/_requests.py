@@ -1,7 +1,9 @@
 """Build OpenAI request paths and JSON bodies for both clients."""
 
+import inspect
+import json
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 from pydantic import BaseModel, TypeAdapter
@@ -76,15 +78,96 @@ def _history(
     return history
 
 
-def _response_body(model: str, input: types.ResponseInput | None) -> dict[str, object]:
-    body: dict[str, object] = {"model": model}
-    if input is not None:
-        body["input"] = (
-            input
-            if isinstance(input, str)
-            else _history(input, types.ResponseOutputItem)
-        )
-    return body
+def _response_input(input: types.ResponseInput) -> str | list[dict[str, Any]]:
+    if isinstance(input, str):
+        return input
+    items = types.response_input_items(input)
+    # Editing an earlier message or tool result can invalidate later reasoning
+    # on models that check the prefix. Look for prefix_mismatch in the response's
+    # input_transformations when diagnosing lost reasoning.
+    # https://developers.openai.com/api/docs/guides/reasoning#reasoning-item-removal-across-requests
+    history = _history(items, types.ResponseOutputItem)
+    for original, item in zip(items, history):
+        # Only handwritten function calls get the dict shorthand. Never
+        # re-encode generated argument strings or change opaque replay items.
+        if (
+            isinstance(original, dict)
+            and item.get("type") == "function_call"
+            and isinstance(item.get("arguments"), dict)
+        ):
+            item["arguments"] = json.dumps(
+                item["arguments"], ensure_ascii=False, allow_nan=False
+            )
+    return history
+
+
+def _tool(value: object, *, reference: bool) -> dict[str, Any]:
+    """Keep API dictionaries intact and describe Python functions without running them."""
+    if isinstance(value, dict):
+        return value
+    if not (inspect.isfunction(value) or inspect.ismethod(value)):
+        raise TypeError("Expected a tool dictionary, Python function or bound method.")
+    tool: dict[str, Any] = {"type": "function", "name": value.__name__}
+    if not reference:
+        schema = TypeAdapter(cast(Any, value)).json_schema()
+        if schema.get("type") != "object":
+            raise ValueError("A function tool must accept named arguments.")
+        tool["parameters"] = schema
+        # Responses can infer strict mode when the flag is omitted, making
+        # optional parameters required. Opt out to preserve Python defaults.
+        # https://developers.openai.com/api/docs/guides/function-calling#strict-mode
+        tool["strict"] = False
+        if description := inspect.getdoc(value):
+            tool["description"] = description
+    return tool
+
+
+def _tool_list(tools: Iterable[object], *, references: bool) -> list[dict[str, Any]]:
+    if isinstance(tools, (str, bytes, dict)):
+        raise TypeError("Pass tools as a list, even for a single tool.")
+    return [_tool(tool, reference=references) for tool in tools]
+
+
+def _strict_schema(schema: dict[str, Any]) -> None:
+    """Apply strict object rules to a freshly generated Pydantic schema."""
+    # Strict output requires every object to reject extra keys and list every
+    # property as required. An optional value is represented by allowing null.
+    # https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas
+    if schema.get("type") == "object":
+        if schema.get("additionalProperties", False) is not False:
+            raise ValueError("Strict JSON output requires objects with fixed fields.")
+        schema["additionalProperties"] = False
+        schema["required"] = list(schema.get("properties", {}))
+    schema.pop("default", None)
+    for key in ("$defs", "properties"):
+        for child in schema.get(key, {}).values():
+            _strict_schema(child)
+    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
+        for child in schema.get(key, []):
+            _strict_schema(child)
+    if isinstance(schema.get("items"), dict):
+        _strict_schema(schema["items"])
+
+
+def _text_format(model: type[BaseModel]) -> types.ResponseTextFormatParam:
+    if not issubclass(model, BaseModel):
+        raise TypeError("text.format must be a format dictionary or Pydantic model.")
+    schema = model.model_json_schema()
+    _strict_schema(schema)
+    # Recursive models can put their root object in $defs.
+    if ref := schema.get("$ref"):
+        root = schema.get("$defs", {}).get(ref.removeprefix("#/$defs/"))
+        if root is not None:
+            del schema["$ref"]
+            schema = {**root, **schema}
+    if schema.get("type") != "object":
+        raise ValueError("Structured output requires a JSON object at the root.")
+    return {
+        "type": "json_schema",
+        "name": model.__name__,
+        "strict": True,
+        "schema": schema,
+    }
 
 
 def _prepare_post(
@@ -105,12 +188,50 @@ def _prepare_post(
     return path, request, params.get("http_options")
 
 
+def _prepare_response(
+    path: str,
+    model: str,
+    input: types.ResponseInput | None,
+    params: types._ResponseContextParams | None,
+    *,
+    stream: bool = False,
+) -> _PostRequest:
+    """Use identical input, tool and format representations for counting and creation."""
+    body: dict[str, object] = {"model": model}
+    if input is not None:
+        body["input"] = _response_input(input)
+    path, body, options = _prepare_post(path, body, params, stream=stream)
+    if not params:
+        return path, body, options
+
+    tools = params.get("tools")
+    if tools is not None:
+        body["tools"] = _tool_list(tools, references=False)
+    choice = params.get("tool_choice")
+    if callable(choice):
+        body["tool_choice"] = _tool(choice, reference=True)
+    elif isinstance(choice, dict) and choice.get("type") == "allowed_tools":
+        # Restrict selection through tool_choice while keeping the complete
+        # tools list stable across requests for prompt caching.
+        # https://developers.openai.com/api/docs/guides/function-calling#tool-choice
+        if "tools" not in choice:
+            raise ValueError("An allowed_tools choice requires a tools list.")
+        body["tool_choice"] = {
+            **choice,
+            "tools": _tool_list(choice["tools"], references=True),
+        }
+    text = params.get("text")
+    if text and isinstance(fmt := text.get("format"), type):
+        body["text"] = {**text, "format": _text_format(fmt)}
+    return path, body, options
+
+
 def prepare_count_tokens(
     model: str,
     input: types.ResponseInput,
     params: types.CountTokensParams | None,
 ) -> _PostRequest:
-    return _prepare_post("responses/input_tokens", _response_body(model, input), params)
+    return _prepare_response("responses/input_tokens", model, input, params)
 
 
 def prepare_create_response(
@@ -120,9 +241,7 @@ def prepare_create_response(
     *,
     stream: bool,
 ) -> _PostRequest:
-    return _prepare_post(
-        "responses", _response_body(model, input), params, stream=stream
-    )
+    return _prepare_response("responses", model, input, params, stream=stream)
 
 
 def prepare_create_chat_completion(

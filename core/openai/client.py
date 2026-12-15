@@ -18,10 +18,22 @@ _LIST_RESPONSE: TypeAdapter[types.ListModelsResponse] = TypeAdapter(
 )
 
 
+def _output_format(params: types.ResponseCreateParams | None) -> types._OutputFormat:
+    """Keep only the parser selection, independent of later edits to params."""
+    # This helper and response.text.format both reflect the request-level
+    # format. If a configuration_update switches schemas, the caller must
+    # parse the final answer with the latest schema from the input history.
+    # https://developers.openai.com/api/docs/guides/structured-outputs#change-the-response-format-mid-conversation
+    text = params.get("text") if params else None
+    fmt = text.get("format") if text else None
+    return fmt.get("type") if isinstance(fmt, dict) else fmt
+
+
 def _decode_response(
     client: _client._BaseClient[BaseApiClient],
     response: types.HttpResponse,
     result_type: type[_ResponseT] | TypeAdapter[_ResponseT],
+    text_format: types._OutputFormat = None,
 ) -> _ResponseT:
     data = json.loads(response.body or "")
     if isinstance(result_type, TypeAdapter):
@@ -41,6 +53,12 @@ def _decode_response(
         result = client._process_response_data(result_type, data)
     if isinstance(result, types._APIResponse):
         result.http_response = types.HttpResponse(headers=response.headers)
+    if text_format is not None:
+        output = (
+            result.response if isinstance(result, types.ResponseStreamEvent) else result
+        )
+        if isinstance(output, types.Response):
+            output._text_format = text_format
     client._api_client._verify_response(result)
     return result
 
@@ -108,14 +126,17 @@ class Client(_client.SyncClient[BaseApiClient]):
     ) -> types.Response | Generator[types.ResponseStreamEvent, None, None]:
         """Create a response or stream named Responses API events.
 
-        Input can combine handwritten items and previous response.output items.
-        When replaying a stream, use the completed items from the final response.
+        Input accepts messages, bare multimodal parts and prior output items.
+        Python tools are declared only. Use call.to_tool_output() and
+        response.next_input() to continue, using the final response for streams.
+        A Pydantic model in params["text"]["format"] enables typed output_parsed.
         """
         request = _requests.prepare_create_response(model, input, params, stream=stream)
+        text_format = _output_format(params)
         if stream:
-            return self._stream(request, types.ResponseStreamEvent)
+            return self._stream(request, types.ResponseStreamEvent, text_format)
         response = self._api_client.request("post", *request)
-        return _decode_response(self, response, types.Response)
+        return _decode_response(self, response, types.Response, text_format)
 
     @overload
     def create_chat_completion(
@@ -158,12 +179,15 @@ class Client(_client.SyncClient[BaseApiClient]):
         return _decode_response(self, response, types.ChatCompletion)
 
     def _stream(
-        self, request: _requests._PostRequest, event_type: type[_ResponseT]
+        self,
+        request: _requests._PostRequest,
+        event_type: type[_ResponseT],
+        text_format: types._OutputFormat = None,
     ) -> Generator[_ResponseT, None, None]:
         responses = self._api_client.request_streamed("post", *request)
         with closing(responses):
             for response in responses:
-                yield _decode_response(self, response, event_type)
+                yield _decode_response(self, response, event_type, text_format)
 
 
 class AsyncClient(_client.AsyncClient[BaseApiClient]):
@@ -231,14 +255,17 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
     ) -> types.Response | AsyncGenerator[types.ResponseStreamEvent, None]:
         """Create a response or stream named Responses API events.
 
-        Input can combine handwritten items and previous response.output items.
-        When replaying a stream, use the completed items from the final response.
+        Input accepts messages, bare multimodal parts and prior output items.
+        Python tools are declared only. Use call.to_tool_output() and
+        response.next_input() to continue, using the final response for streams.
+        A Pydantic model in params["text"]["format"] enables typed output_parsed.
         """
         request = _requests.prepare_create_response(model, input, params, stream=stream)
+        text_format = _output_format(params)
         if stream:
-            return self._stream(request, types.ResponseStreamEvent)
+            return self._stream(request, types.ResponseStreamEvent, text_format)
         response = await self._api_client.async_request("post", *request)
-        return _decode_response(self, response, types.Response)
+        return _decode_response(self, response, types.Response, text_format)
 
     @overload
     async def create_chat_completion(
@@ -281,9 +308,12 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         return _decode_response(self, response, types.ChatCompletion)
 
     async def _stream(
-        self, request: _requests._PostRequest, event_type: type[_ResponseT]
+        self,
+        request: _requests._PostRequest,
+        event_type: type[_ResponseT],
+        text_format: types._OutputFormat = None,
     ) -> AsyncGenerator[_ResponseT, None]:
         responses = await self._api_client.async_request_streamed("post", *request)
         async with aclosing(responses):
             async for response in responses:
-                yield _decode_response(self, response, event_type)
+                yield _decode_response(self, response, event_type, text_format)

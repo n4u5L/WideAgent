@@ -1,7 +1,8 @@
 import { ChevronDown, ChevronRight } from 'lucide-solid'
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, untrack, type JSX } from 'solid-js'
+import { animationLevel } from '../../helpers/animationLevel'
 import { t } from '../../i18n'
-import { AutoHeight } from './AutoHeight'
+import { AutoHeight } from '../AutoHeight'
 import { Step } from './Step'
 import { summarize } from './summary'
 import type { ChainOfThoughtProps } from './types'
@@ -50,7 +51,7 @@ function Summary(props: { value: ReturnType<typeof summarize> }) {
 function slideWindow(list: HTMLOListElement, enabled: () => boolean) {
   let previous = new Map<Element, number>()
   createEffect(() => {
-    if (!enabled() || getComputedStyle(list).getPropertyValue('--cot-slide').trim() === 'none') {
+    if (!enabled() || animationLevel() < 2) {
       previous.clear()
       return
     }
@@ -140,17 +141,19 @@ export function ChainOfThought(props: ChainOfThoughtProps) {
             </Collapsible>
           </>
         }>
-          <AutoHeight>
-            <Show when={hidden() > 0}>
-              <button type="button" class="cot-toggle" aria-expanded={expanded()} onClick={toggle}>
-                <ChevronDown size={17} />
-                {expanded() ? t('ChainOfThought.Collapse') : t('ChainOfThought.Expand', props.steps.length)}
-              </button>
-            </Show>
-            <Show when={props.steps.length} fallback={<div class="cot-wait">{t('ChainOfThought.Waiting')}</div>}>
-              {list()}
-            </Show>
-          </AutoHeight>
+          <div class="cot-card">
+            <AutoHeight overflowHidden>
+              <Show when={hidden() > 0}>
+                <button type="button" class="cot-toggle" aria-expanded={expanded()} onClick={toggle}>
+                  <ChevronDown size={17} />
+                  {expanded() ? t('ChainOfThought.Collapse') : t('ChainOfThought.Expand', props.steps.length)}
+                </button>
+              </Show>
+              <Show when={props.steps.length} fallback={<div class="cot-wait">{t('ChainOfThought.Waiting')}</div>}>
+                {list()}
+              </Show>
+            </AutoHeight>
+          </div>
         </Show>
       </section>
     </Show>

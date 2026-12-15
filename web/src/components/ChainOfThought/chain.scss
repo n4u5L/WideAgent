@@ -1,3 +1,5 @@
+@use '../../scss/mixins/animationLevel' as *;
+
 .cot {
   --muted: var(--cot-muted, #65716f);
   --accent: var(--cot-accent, #087865);
@@ -43,7 +45,9 @@
     color: var(--muted);
     height: 34px;
     padding: 0 4px;
-    svg { transition: transform 180ms; }
+  }
+  .cot-header svg, .cot-arrow {
+    @include animation-level(2) { transition: transform 180ms; }
   }
   .cot-header[aria-expanded=true] svg, .cot-row[aria-expanded=true] .cot-arrow {
     transform: rotate(90deg);
@@ -56,12 +60,10 @@
 }
 
 .cot-card {
-  overflow: hidden;
+  padding: 8px 12px;
   background: var(--cot-surface, #f5f7f7);
   border-radius: 8px;
-  transition: height 200ms ease;
 }
-.cot-inner { padding: 8px 12px; }
 .cot-list { padding: 0; margin: 0; list-style: none; }
 .cot-step {
   position: relative;
@@ -76,9 +78,11 @@
   &::before { top: 0; height: 8px; }
   &::after { top: 34px; bottom: 0; }
   svg { color: var(--muted); }
-  &.is-active svg:first-child { color: var(--accent); animation: cot-pulse 1s ease-in-out infinite alternate; }
+  &.is-active svg:first-child {
+    color: var(--accent);
+    @include animation-level(2) { animation: cot-pulse 1s ease-in-out infinite alternate; }
+  }
 }
-.cot-arrow { transition: transform 180ms; }
 .cot-label, .cot-hint {
   overflow: hidden;
   white-space: nowrap;
@@ -106,8 +110,11 @@
   padding-block: 2px 12px;
   padding-inline: 34px 8px;
   button { width: min(30%, 132px); aspect-ratio: 3 / 2; overflow: hidden; }
-  img { width: 100%; height: 100%; object-fit: cover; transition: transform 180ms; }
-  button:hover img { transform: scale(1.06); }
+  img { width: 100%; height: 100%; object-fit: cover; }
+  @include animation-level(2) {
+    img { transition: transform 180ms; }
+    button:hover img { transform: scale(1.06); }
+  }
 }
 .cot-viewer {
   padding: 0;
@@ -141,7 +148,7 @@
   display: grid;
   grid-template-rows: 0fr;
   opacity: 0;
-  transition: grid-template-rows 220ms ease, opacity 180ms;
+  @include animation-level(1) { transition: grid-template-rows 220ms ease, opacity 180ms; }
   &.is-open { grid-template-rows: 1fr; opacity: 1; }
   > div { min-height: 0; overflow: hidden; }
 }
@@ -151,18 +158,16 @@
   white-space: nowrap;
   height: 24px;
   line-height: 24px;
+  @include animation-level(2) { --cot-summary-offset: 100%; }
   &::before { content: attr(data-label); visibility: hidden; }
   > span { position: absolute; inset: 0; overflow: hidden; text-overflow: ellipsis; }
 }
-.cot-out { animation: cot-leave 180ms both; }
-.cot-out + .cot-in { animation: cot-enter 180ms both; }
-@keyframes cot-leave { to { transform: translateY(var(--exit, -100%)); opacity: 0; } }
-@keyframes cot-enter { from { transform: translateY(var(--enter, 100%)); opacity: 0; } }
-@keyframes cot-pulse { to { opacity: .45; } }
-
-@media (prefers-reduced-motion: reduce) {
-  .cot {
-    --cot-slide: none;
-    * { transition: none !important; animation: none !important; }
+.cot-out {
+  @include animation-level(1) {
+    animation: cot-leave 180ms both;
+    + .cot-in { animation: cot-enter 180ms both; }
   }
 }
+@keyframes cot-leave { to { transform: translateY(calc(-1 * var(--cot-summary-offset, 0%))); opacity: 0; } }
+@keyframes cot-enter { from { transform: translateY(var(--cot-summary-offset, 0%)); opacity: 0; } }
+@keyframes cot-pulse { to { opacity: .45; } }
