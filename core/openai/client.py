@@ -1,11 +1,13 @@
 """Public synchronous and asynchronous OpenAI clients."""
 
+import json
 from collections.abc import AsyncGenerator, Generator
 from contextlib import aclosing, closing
-from typing import Literal, Self, TypeVar, overload
+from typing import Literal, TypeVar, cast, overload
 
 from pydantic import TypeAdapter
 
+from ..common import _client
 from . import _requests, types
 from ._api_client import BaseApiClient
 
@@ -16,75 +18,65 @@ _LIST_RESPONSE: TypeAdapter[types.ListModelsResponse] = TypeAdapter(
 )
 
 
-class _BaseClient:
-    """Use a caller-managed API client or build one from an API key and HTTP options."""
-
-    _mode: Literal["sync", "async"]
-
-    def __init__(
-        self,
-        api_client: BaseApiClient | None = None,
-        *,
-        api_key: str | None = None,
-        http_options: types.HttpOptionsOrDict | None = None,
-    ) -> None:
-        self._owns_api_client = api_client is None
-        if api_client is None:
-            api_client = BaseApiClient(
-                api_key=api_key, http_options=http_options, _mode=self._mode
-            )
-        elif api_key is not None or http_options is not None:
-            raise ValueError("Pass either api_client or api_key and http_options.")
-        self._api_client = api_client
-
-    def _decode(
-        self,
-        response: types.HttpResponse,
-        result_type: type[_ResponseT] | TypeAdapter[_ResponseT],
-    ) -> _ResponseT:
-        body = response.body or ""
-        if isinstance(result_type, TypeAdapter):
-            result = result_type.validate_json(body, context="api_response")
+def _decode_response(
+    client: _client._BaseClient[BaseApiClient],
+    response: types.HttpResponse,
+    result_type: type[_ResponseT] | TypeAdapter[_ResponseT],
+) -> _ResponseT:
+    data = json.loads(response.body or "")
+    if isinstance(result_type, TypeAdapter):
+        # Either route can serve either catalog. Pick the model from the payload.
+        if client._strict_response_validation or not isinstance(data, dict):
+            result = result_type.validate_python(data, context="api_response")
         else:
-            result = result_type.model_validate_json(body, context="api_response")
-        if isinstance(result, types._APIResponse):
-            result.http_response = types.HttpResponse(headers=response.headers)
-        self._api_client._verify_response(result)
-        return result
+            catalog = (
+                types.CodexModelsResponse
+                if "models" in data and not isinstance(data.get("data"), list)
+                else types.OpenAIModelsResponse
+            )
+            result = client._process_response_data(
+                cast(type[_ResponseT], catalog), data
+            )
+    else:
+        result = client._process_response_data(result_type, data)
+    if isinstance(result, types._APIResponse):
+        result.http_response = types.HttpResponse(headers=response.headers)
+    client._api_client._verify_response(result)
+    return result
 
 
-class Client(_BaseClient):
+class Client(_client.SyncClient[BaseApiClient]):
     """Synchronous OpenAI model queries, token counting and generation."""
 
-    _mode = "sync"
+    _api_client_type = BaseApiClient
 
     def get(
-        self, *, model: str, config: types.GetModelConfigOrDict | None = None
+        self, *, model: str, config: types.GetModelConfig | None = None
     ) -> types.Model:
         """Fetch metadata for one model by ID."""
         path, options = _requests.prepare_get_model(model, config)
         response = self._api_client.request("get", path, {}, options)
-        return self._decode(response, types.Model)
+        return _decode_response(self, response, types.Model)
 
     def list(
-        self, *, config: types.ListModelsConfigOrDict | None = None
+        self, *, config: types.ListModelsConfig | None = None
     ) -> types.ListModelsResponse:
         """Fetch a standard model list or Codex catalog in one request."""
-        path, options = _requests.prepare_list_models(config)
-        response = self._api_client.request("get", path, {}, options)
-        return self._decode(response, _LIST_RESPONSE)
+        path, params, options = _requests.prepare_list_models(config)
+        response = self._api_client.request("get", path, {}, options, params=params)
+        return _decode_response(self, response, _LIST_RESPONSE)
 
     def count_tokens(
         self,
         *,
         model: str,
         input: types.ResponseInput,
-        config: types.CountTokensConfigOrDict | None = None,
+        config: types.CountTokensConfig | None = None,
     ) -> types.CountTokensResponse:
         """Count input tokens for a Responses API request."""
         path, request, options = _requests.prepare_count_tokens(model, input, config)
         response = self._api_client.request("post", path, request, options)
-        return self._decode(response, types.CountTokensResponse)
+        return _decode_response(self, response, types.CountTokensResponse)
 
     @overload
     def create_response(
@@ -92,7 +84,7 @@ class Client(_BaseClient):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfigOrDict | None = None,
+        config: types.CreateResponseConfig | None = None,
         stream: Literal[False] = False,
     ) -> types.Response: ...
 
@@ -102,7 +94,7 @@ class Client(_BaseClient):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfigOrDict | None = None,
+        config: types.CreateResponseConfig | None = None,
         stream: Literal[True],
     ) -> Generator[types.ResponseStreamEvent, None, None]: ...
 
@@ -111,7 +103,7 @@ class Client(_BaseClient):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfigOrDict | None = None,
+        config: types.CreateResponseConfig | None = None,
         stream: bool = False,
     ) -> types.Response | Generator[types.ResponseStreamEvent, None, None]:
         """Create a response or stream named Responses API events."""
@@ -119,7 +111,7 @@ class Client(_BaseClient):
         if stream:
             return self._stream(request, types.ResponseStreamEvent)
         response = self._api_client.request("post", *request)
-        return self._decode(response, types.Response)
+        return _decode_response(self, response, types.Response)
 
     @overload
     def create_chat_completion(
@@ -127,7 +119,7 @@ class Client(_BaseClient):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfigOrDict | None = None,
+        config: types.CreateChatCompletionConfig | None = None,
         stream: Literal[False] = False,
     ) -> types.ChatCompletion: ...
 
@@ -137,7 +129,7 @@ class Client(_BaseClient):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfigOrDict | None = None,
+        config: types.CreateChatCompletionConfig | None = None,
         stream: Literal[True],
     ) -> Generator[types.ChatCompletionChunk, None, None]: ...
 
@@ -146,7 +138,7 @@ class Client(_BaseClient):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfigOrDict | None = None,
+        config: types.CreateChatCompletionConfig | None = None,
         stream: bool = False,
     ) -> types.ChatCompletion | Generator[types.ChatCompletionChunk, None, None]:
         """Create a chat completion or stream incremental choice deltas."""
@@ -156,7 +148,7 @@ class Client(_BaseClient):
         if stream:
             return self._stream(request, types.ChatCompletionChunk)
         response = self._api_client.request("post", *request)
-        return self._decode(response, types.ChatCompletion)
+        return _decode_response(self, response, types.ChatCompletion)
 
     def _stream(
         self, request: _requests._PostRequest, event_type: type[_ResponseT]
@@ -164,51 +156,43 @@ class Client(_BaseClient):
         responses = self._api_client.request_streamed("post", *request)
         with closing(responses):
             for response in responses:
-                yield self._decode(response, event_type)
-
-    def close(self) -> None:
-        if self._owns_api_client:
-            self._api_client.close()
-
-    def __enter__(self) -> Self:
-        return self
-
-    def __exit__(self, *exc_info: object) -> None:
-        self.close()
+                yield _decode_response(self, response, event_type)
 
 
-class AsyncClient(_BaseClient):
+class AsyncClient(_client.AsyncClient[BaseApiClient]):
     """Asynchronous OpenAI model queries, token counting and generation."""
 
-    _mode = "async"
+    _api_client_type = BaseApiClient
 
     async def get(
-        self, *, model: str, config: types.GetModelConfigOrDict | None = None
+        self, *, model: str, config: types.GetModelConfig | None = None
     ) -> types.Model:
         """Fetch metadata for one model by ID."""
         path, options = _requests.prepare_get_model(model, config)
         response = await self._api_client.async_request("get", path, {}, options)
-        return self._decode(response, types.Model)
+        return _decode_response(self, response, types.Model)
 
     async def list(
-        self, *, config: types.ListModelsConfigOrDict | None = None
+        self, *, config: types.ListModelsConfig | None = None
     ) -> types.ListModelsResponse:
         """Fetch a standard model list or Codex catalog in one request."""
-        path, options = _requests.prepare_list_models(config)
-        response = await self._api_client.async_request("get", path, {}, options)
-        return self._decode(response, _LIST_RESPONSE)
+        path, params, options = _requests.prepare_list_models(config)
+        response = await self._api_client.async_request(
+            "get", path, {}, options, params=params
+        )
+        return _decode_response(self, response, _LIST_RESPONSE)
 
     async def count_tokens(
         self,
         *,
         model: str,
         input: types.ResponseInput,
-        config: types.CountTokensConfigOrDict | None = None,
+        config: types.CountTokensConfig | None = None,
     ) -> types.CountTokensResponse:
         """Count input tokens for a Responses API request."""
         path, request, options = _requests.prepare_count_tokens(model, input, config)
         response = await self._api_client.async_request("post", path, request, options)
-        return self._decode(response, types.CountTokensResponse)
+        return _decode_response(self, response, types.CountTokensResponse)
 
     @overload
     async def create_response(
@@ -216,7 +200,7 @@ class AsyncClient(_BaseClient):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfigOrDict | None = None,
+        config: types.CreateResponseConfig | None = None,
         stream: Literal[False] = False,
     ) -> types.Response: ...
 
@@ -226,7 +210,7 @@ class AsyncClient(_BaseClient):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfigOrDict | None = None,
+        config: types.CreateResponseConfig | None = None,
         stream: Literal[True],
     ) -> AsyncGenerator[types.ResponseStreamEvent, None]: ...
 
@@ -235,7 +219,7 @@ class AsyncClient(_BaseClient):
         *,
         model: str,
         input: types.ResponseInput | None = None,
-        config: types.CreateResponseConfigOrDict | None = None,
+        config: types.CreateResponseConfig | None = None,
         stream: bool = False,
     ) -> types.Response | AsyncGenerator[types.ResponseStreamEvent, None]:
         """Create a response or stream named Responses API events."""
@@ -243,7 +227,7 @@ class AsyncClient(_BaseClient):
         if stream:
             return self._stream(request, types.ResponseStreamEvent)
         response = await self._api_client.async_request("post", *request)
-        return self._decode(response, types.Response)
+        return _decode_response(self, response, types.Response)
 
     @overload
     async def create_chat_completion(
@@ -251,7 +235,7 @@ class AsyncClient(_BaseClient):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfigOrDict | None = None,
+        config: types.CreateChatCompletionConfig | None = None,
         stream: Literal[False] = False,
     ) -> types.ChatCompletion: ...
 
@@ -261,7 +245,7 @@ class AsyncClient(_BaseClient):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfigOrDict | None = None,
+        config: types.CreateChatCompletionConfig | None = None,
         stream: Literal[True],
     ) -> AsyncGenerator[types.ChatCompletionChunk, None]: ...
 
@@ -270,7 +254,7 @@ class AsyncClient(_BaseClient):
         *,
         model: str,
         messages: types.ChatMessages,
-        config: types.CreateChatCompletionConfigOrDict | None = None,
+        config: types.CreateChatCompletionConfig | None = None,
         stream: bool = False,
     ) -> types.ChatCompletion | AsyncGenerator[types.ChatCompletionChunk, None]:
         """Create a chat completion or stream incremental choice deltas."""
@@ -280,7 +264,7 @@ class AsyncClient(_BaseClient):
         if stream:
             return self._stream(request, types.ChatCompletionChunk)
         response = await self._api_client.async_request("post", *request)
-        return self._decode(response, types.ChatCompletion)
+        return _decode_response(self, response, types.ChatCompletion)
 
     async def _stream(
         self, request: _requests._PostRequest, event_type: type[_ResponseT]
@@ -288,14 +272,4 @@ class AsyncClient(_BaseClient):
         responses = await self._api_client.async_request_streamed("post", *request)
         async with aclosing(responses):
             async for response in responses:
-                yield self._decode(response, event_type)
-
-    async def aclose(self) -> None:
-        if self._owns_api_client:
-            await self._api_client.aclose()
-
-    async def __aenter__(self) -> Self:
-        return self
-
-    async def __aexit__(self, *exc_info: object) -> None:
-        await self.aclose()
+                yield _decode_response(self, response, event_type)

@@ -5,7 +5,7 @@ import inspect
 import json
 import logging
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, cast
 
 from pydantic import TypeAdapter
 
@@ -25,29 +25,30 @@ def _function_adapter(
         raise ValueError(
             f"Coroutine function {tool.__name__} cannot be called synchronously."
         )
-    return TypeAdapter(tool)
+    # TypeAdapter also supports callables, beyond the type forms in its signature.
+    return TypeAdapter(cast(Any, tool))
 
 
 def prepare(
     config: types.GenerateContentConfig | None, *, allow_async: bool = False
 ) -> tuple[int, dict[str, TypeAdapter[Any]]] | None:
     """Return the turn limit and registered functions, or None for manual use."""
-    options = config.automatic_function_calling if config else None
-    limit = options.maximum_remote_calls if options else None
+    options = config.get("automatic_function_calling") if config else None
+    limit = options.get("maximum_remote_calls") if options else None
     if limit is None:
         limit = types.DEFAULT_MAX_REMOTE_CALLS
     if limit <= 0:
         logger.warning("A nonpositive maximum_remote_calls disables automatic calling.")
         return None
-    if options and options.disable:
+    if options and options.get("disable"):
         return None
 
-    tools = config.tools if config and config.tools else []
+    tools = (config.get("tools") if config else None) or []
     manual = [
         i
         for i, tool in enumerate(tools)
-        if isinstance(tool, types.Tool)
-        and (tool.function_declarations or tool.mcp_servers)
+        if isinstance(tool, dict)
+        and (tool.get("function_declarations") or tool.get("mcp_servers"))
     ]
     if manual:
         if len(manual) != len(tools):
@@ -58,7 +59,7 @@ def prepare(
 
     functions: dict[str, TypeAdapter[Any]] = {}
     for tool in tools:
-        if isinstance(tool, types.Tool):
+        if isinstance(tool, dict):
             continue
         functions[tool.__name__] = _function_adapter(tool, allow_async=allow_async)
     return limit, functions
@@ -81,7 +82,7 @@ def response_parts(
     """Execute the requested functions in order and preserve their call IDs."""
     parts = []
     for call in calls:
-        if call.name is None or call.args is None:
+        if not isinstance(call.name, str) or not isinstance(call.args, dict):
             continue
         function = functions[call.name]
         try:
@@ -110,7 +111,9 @@ async def get_function_response_parts_async(
     """Run tools in call order without blocking the event loop on sync functions."""
     parts = []
     for call in response.function_calls or ():
-        if call.name is None:
+        if not isinstance(call.name, str) or (
+            call.args is not None and not isinstance(call.args, dict)
+        ):
             continue
         function = function_map[call.name]
         try:

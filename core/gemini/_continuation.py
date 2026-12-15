@@ -13,12 +13,11 @@ MAX_STREAM_RECONNECTS_WITHOUT_PROGRESS = 3
 
 def next_token(response: types.GenerateContentResponse) -> bytes | None:
     """Only the first candidate determines whether generation can resume."""
-    if not response.candidates:
+    first = response._first_candidate
+    if first is None or first.finish_reason not in (None, "CONTINUATION"):
         return None
-    first = response.candidates[0]
-    if first.finish_reason not in (None, "CONTINUATION"):
-        return None
-    return first.continuation_token or None
+    token = first.continuation_token
+    return token if isinstance(token, bytes) and token else None
 
 
 def _shift_grounding(
@@ -95,7 +94,12 @@ def _modality_totals(
 
 def _merge_model(previous: _Model, current: _Model) -> _Model:
     """Keep the latest values, accumulating counts and ordered content across calls."""
-    updates: dict[str, Any] = {}
+    updates = {
+        name: value
+        for name, value in (previous.model_extra or {}).items()
+        if name not in (current.model_extra or {})
+        and name not in type(current).model_fields
+    }
     for name in type(current).model_fields:
         if name == "parsed":
             # Recomputed once from the combined text, never merged field by field.
@@ -158,11 +162,11 @@ class _StreamHop:
 class StreamContinuation:
     """Track checkpoints and usage without buffering streamed content."""
 
-    def __init__(self, config: types.GenerateContentConfigOrDict | None) -> None:
-        if isinstance(config, dict):
-            config = types.GenerateContentConfig.model_validate(config)
+    def __init__(self, config: types.GenerateContentConfig | None) -> None:
         self._config = config
-        self._enabled = config is None or config.automatic_continuation is not False
+        self._enabled = (
+            config is None or config.get("automatic_continuation") is not False
+        )
         self._resume_token: bytes | None = None
         self._previous_usage: types.GenerateContentResponseUsageMetadata | None = None
         self._reconnects = 0
@@ -172,8 +176,7 @@ class StreamContinuation:
         self._hop = _StreamHop()
         if self._resume_token is None:
             return self._config
-        base = self._config or types.GenerateContentConfig()
-        return base.model_copy(update={"continuation_token": self._resume_token})
+        return {**(self._config or {}), "continuation_token": self._resume_token}
 
     def observe(
         self, chunk: types.GenerateContentResponse
@@ -185,25 +188,25 @@ class StreamContinuation:
             hop.has_prompt_feedback = True
 
         updates: dict[str, Any] = {}
-        if chunk.candidates:
-            first = chunk.candidates[0]
-            if first.content and first.content.parts:
+        first = chunk._first_candidate
+        if first is not None:
+            if chunk.parts:
                 hop.has_yielded_content = True
             if first.finish_reason:
                 hop.finish_reason = first.finish_reason
-            if first.continuation_token:
-                hop.token = first.continuation_token
+            if token := next_token(chunk):
+                hop.token = token
             elif first.finish_reason not in (None, "CONTINUATION"):
                 hop.token = None
             if self._enabled and hop.token and first.finish_reason == "CONTINUATION":
                 updates["candidates"] = [
                     first.model_copy(update={"finish_reason": None}),
-                    *chunk.candidates[1:],
+                    *(chunk.candidates or [])[1:],
                 ]
 
         # Each event reports a running total for this request. Only completed
         # requests are added to it, so earlier events are never counted twice.
-        if chunk.usage_metadata is not None:
+        if isinstance(chunk.usage_metadata, types.GenerateContentResponseUsageMetadata):
             hop.usage = chunk.usage_metadata
             if self._previous_usage is not None:
                 hop.usage = _merge_model(self._previous_usage, hop.usage)

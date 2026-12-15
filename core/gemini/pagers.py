@@ -16,11 +16,11 @@ class _BasePager(Generic[_T]):
         name: str,
         request: Callable[..., Any],
         response: types.ListModelsResponse,
-        config: types.ListModelsConfigOrDict,
+        config: types.ListModelsConfig,
     ) -> None:
         self.name = name
         self._request = request
-        self.config = dict(config)
+        self.config = config.copy()
         self.page: list[_T]
         self._set_page(response)
         size = self.config.get("page_size")
@@ -29,7 +29,7 @@ class _BasePager(Generic[_T]):
     def _set_page(self, response: types.ListModelsResponse) -> None:
         self.page = getattr(response, self.name) or []
         self.http_response = response.http_response
-        self.config = {**self.config, "page_token": response.next_page_token}
+        self.config["page_token"] = response.next_page_token
         self._index = 0
 
     def __len__(self) -> int:

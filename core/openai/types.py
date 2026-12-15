@@ -1,40 +1,39 @@
-"""Request options and response models for the OpenAI API."""
+"""Request dictionaries and response models for the OpenAI API."""
 
 from collections.abc import Iterable
-from typing import Any, Literal
+from typing import Any, Literal, Required, TypedDict
 
-from pydantic import ConfigDict, Field
+from pydantic import Field
 
 from ..common import types as _common
 from ..common.types import ApiModel as _BaseModel
 
 HttpOptions = _common.HttpOptions
 HttpOptionsOrDict = _common.HttpOptionsOrDict
+HttpOptionsParam = _common.HttpOptionsParam
+HttpRetryOptionsParam = _common.HttpRetryOptionsParam
 HttpResponse = _common.HttpResponse
 HttpRetryOptions = _common.HttpRetryOptions
 
 
-class GetModelConfig(_BaseModel):
-    http_options: HttpOptions | None = None
+class GetModelConfig(TypedDict, total=False):
+    http_options: HttpOptionsOrDict | None
 
 
-GetModelConfigOrDict = GetModelConfig | dict[str, Any]
-
-
-class ListModelsConfig(_BaseModel):
+class ListModelsConfig(GetModelConfig, total=False):
     """Set endpoint="codex" for /backend-api/codex/models.
 
     client_version and format are query parameters. Either route can return
     a standard list or a catalog, depending on the server.
     """
 
-    http_options: HttpOptions | None = None
-    endpoint: Literal["models", "codex"] = "models"
-    client_version: str | None = Field(default=None, pattern=r"\S")
-    format: Literal["codex"] | None = None
+    endpoint: Literal["models", "codex"]
+    client_version: str | None
+    format: Literal["codex"] | None
 
 
-ListModelsConfigOrDict = ListModelsConfig | dict[str, Any]
+GetModelConfigOrDict = GetModelConfig
+ListModelsConfigOrDict = ListModelsConfig
 
 
 class Model(_BaseModel):
@@ -60,44 +59,38 @@ class OpenAIModelsResponse(_APIResponse):
     success: bool | None = None
 
 
-class _CodexMetadata(_BaseModel):
-    """Keep extensions when a server publishes a newer catalog schema."""
-
-    model_config = ConfigDict(extra="allow")
-
-
-class ReasoningEffortPreset(_CodexMetadata):
+class ReasoningEffortPreset(_BaseModel):
     effort: str
     description: str | None = None
 
 
-class ModelServiceTier(_CodexMetadata):
+class ModelServiceTier(_BaseModel):
     id: str
     name: str | None = None
     description: str | None = None
 
 
-class ModelAccessPrograms(_CodexMetadata):
+class ModelAccessPrograms(_BaseModel):
     cyber: list[str] | None = None
     daybreak_availability: str | None = None
 
 
-class ModelAvailabilityNux(_CodexMetadata):
+class ModelAvailabilityNux(_BaseModel):
     message: str | None = None
 
 
-class ModelInfoUpgrade(_CodexMetadata):
+class ModelInfoUpgrade(_BaseModel):
     model: str | None = None
     migration_markdown: str | None = None
     retirement_at: str | None = None
 
 
-class TruncationPolicy(_CodexMetadata):
+class TruncationPolicy(_BaseModel):
     mode: str | None = None
     limit: int | None = None
 
 
-class GuardianModelPolicy(_CodexMetadata):
+class GuardianModelPolicy(_BaseModel):
     computer_use: str | None = None
     shell: str | None = None
     file_changes: str | None = None
@@ -110,7 +103,7 @@ class GuardianModelPolicy(_CodexMetadata):
     sandboxed_exec_commands: bool | None = None
 
 
-class ModelMessages(_CodexMetadata):
+class ModelMessages(_BaseModel):
     """Catalog templates and the associated client-specific message settings."""
 
     instructions_template: str | None = None
@@ -131,7 +124,7 @@ class ModelMessages(_CodexMetadata):
     confirmation_policies: dict[str, Any] | None = None
 
 
-class CodexModel(_CodexMetadata):
+class CodexModel(_BaseModel):
     """A catalog entry. Missing capabilities stay unset across client versions."""
 
     # Identity and availability.
@@ -225,61 +218,91 @@ class CodexModelsResponse(_APIResponse):
 ListModelsResponse = OpenAIModelsResponse | CodexModelsResponse
 
 
-class ResponseConversationParam(_BaseModel):
+class ResponseConversationParam(TypedDict):
     id: str
 
 
-class Reasoning(_BaseModel):
-    context: Literal["auto", "current_turn", "all_turns"] | None = None
-    effort: str | None = None
-    experimental: dict[str, Any] | None = None
-    generate_summary: Literal["auto", "concise", "detailed"] | None = None
-    mode: str | None = None
-    summary: Literal["auto", "concise", "detailed"] | None = None
+class Reasoning(TypedDict, total=False):
+    context: Literal["auto", "current_turn", "all_turns"] | None
+    effort: str | None
+    experimental: dict[str, Any] | None
+    generate_summary: Literal["auto", "concise", "detailed"] | None
+    mode: str | None
+    summary: Literal["auto", "concise", "detailed"] | None
 
 
-class ResponseTextConfig(_BaseModel):
-    format: dict[str, Any] | None = None
-    verbosity: Literal["low", "medium", "high"] | None = None
+class ResponseTextConfig(TypedDict, total=False):
+    format: dict[str, Any] | None
+    verbosity: Literal["low", "medium", "high"] | None
 
 
-ResponseContextInputItemParam = dict[str, Any]
+class ResponseContextInputItemParam(TypedDict, total=False):
+    """A message, tool interaction or reference supplied to the Responses API."""
+
+    type: str
+    id: str
+    role: Literal["developer", "system", "user", "assistant"]
+    content: str | list[dict[str, Any]]
+    status: str
+    phase: str | None
+    call_id: str
+    name: str
+    arguments: str
+    output: str | list[dict[str, Any]]
+    summary: list[dict[str, Any]]
+    encrypted_content: str | None
+
+
+class ResponseContextToolParam(TypedDict, total=False):
+    type: Required[str]
+    name: str
+    description: str | None
+    parameters: dict[str, Any] | None
+    strict: bool | None
+    function: dict[str, Any]
+
+
+class ChatCompletionMessageParam(TypedDict, total=False):
+    role: Required[
+        Literal["developer", "system", "user", "assistant", "tool", "function"]
+    ]
+    content: str | list[dict[str, Any]] | None
+    name: str
+    refusal: str | None
+    audio: dict[str, Any] | None
+    function_call: dict[str, Any] | None
+    tool_calls: list[dict[str, Any]]
+    tool_call_id: str
+
+
 ResponseInput = str | Iterable[ResponseContextInputItemParam]
-ResponseContextToolParam = dict[str, Any]
-ChatCompletionMessageParam = dict[str, Any]
 ChatMessages = Iterable[ChatCompletionMessageParam]
 ToolChoice = Literal["none", "auto", "required"] | dict[str, Any]
 
 
-class _RequestConfig(_BaseModel):
-    http_options: HttpOptions | None = None
-    parallel_tool_calls: bool | None = None
-    tool_choice: ToolChoice | None = None
-    tools: list[ResponseContextToolParam] | None = None
+class _RequestConfig(TypedDict, total=False):
+    http_options: HttpOptionsOrDict | None
+    parallel_tool_calls: bool | None
+    tool_choice: ToolChoice | None
+    tools: list[ResponseContextToolParam] | None
 
 
-class _ResponseContextConfig(_RequestConfig):
-    conversation: str | ResponseConversationParam | None = None
-    instructions: str | None = None
-    previous_response_id: str | None = None
-    reasoning: Reasoning | None = None
-    text: ResponseTextConfig | None = None
-    truncation: Literal["auto", "disabled"] | None = None
+class _ResponseContextConfig(_RequestConfig, total=False):
+    conversation: str | ResponseConversationParam | None
+    instructions: str | None
+    previous_response_id: str | None
+    reasoning: Reasoning | None
+    text: ResponseTextConfig | None
+    truncation: Literal["auto", "disabled"] | None
 
 
-class CountTokensConfig(_ResponseContextConfig):
+class CountTokensConfig(_ResponseContextConfig, total=False):
     """Context and tool settings used when counting Responses API input tokens."""
 
-    personality: str | None = Field(default=None, max_length=64)
+    personality: str | None
 
 
-CountTokensConfigOrDict = CountTokensConfig | dict[str, Any]
-
-
-class _CountTokensParameters(_BaseModel):
-    model: str
-    input: str | list[ResponseContextInputItemParam]
-    config: CountTokensConfig | None = None
+CountTokensConfigOrDict = CountTokensConfig
 
 
 class CountTokensResponse(_APIResponse):
@@ -289,85 +312,67 @@ class CountTokensResponse(_APIResponse):
     input_tokens: int = Field(ge=0)
 
 
-class _GenerationConfig(_RequestConfig):
-    metadata: dict[str, str] | None = None
-    moderation: dict[str, Any] | None = None
-    prompt_cache_key: str | None = None
-    prompt_cache_options: dict[str, Any] | None = None
-    prompt_cache_retention: Literal["in_memory", "24h"] | None = None
-    safety_identifier: str | None = None
-    service_tier: str | None = None
-    store: bool | None = None
-    stream_options: dict[str, Any] | None = None
-    temperature: float | None = None
-    top_logprobs: int | None = None
-    top_p: float | None = None
-    user: str | None = None
+class _GenerationConfig(TypedDict, total=False):
+    metadata: dict[str, str] | None
+    moderation: dict[str, Any] | None
+    prompt_cache_key: str | None
+    prompt_cache_options: dict[str, Any] | None
+    prompt_cache_retention: Literal["in_memory", "24h"] | None
+    safety_identifier: str | None
+    service_tier: str | None
+    store: bool | None
+    stream_options: dict[str, Any] | None
+    temperature: float | None
+    top_logprobs: int | None
+    top_p: float | None
+    user: str | None
 
 
-class CreateResponseConfig(_GenerationConfig, _ResponseContextConfig):
+class CreateResponseConfig(_GenerationConfig, _ResponseContextConfig, total=False):
     """Options for POST /responses, including context shared with count_tokens."""
 
-    access_programs: dict[str, Any] | None = None
-    background: bool | None = None
-    background_options: dict[str, Any] | None = None
-    context_management: list[dict[str, Any]] | None = None
-    image: dict[str, Any] | None = None
-    include: list[str] | None = None
-    max_output_tokens: int | None = None
-    max_tool_calls: int | None = None
-    prompt: dict[str, Any] | None = None
-    storage_routing: dict[str, Any] | None = None
+    access_programs: dict[str, Any] | None
+    background: bool | None
+    background_options: dict[str, Any] | None
+    context_management: list[dict[str, Any]] | None
+    image: dict[str, Any] | None
+    include: list[str] | None
+    max_output_tokens: int | None
+    max_tool_calls: int | None
+    prompt: dict[str, Any] | None
+    storage_routing: dict[str, Any] | None
 
 
-CreateResponseConfigOrDict = CreateResponseConfig | dict[str, Any]
+CreateResponseConfigOrDict = CreateResponseConfig
 
 
-class _CreateResponseParameters(_BaseModel):
-    model: str
-    input: str | list[ResponseContextInputItemParam] | None = None
-    config: CreateResponseConfig | None = None
-
-
-class CreateChatCompletionConfig(_GenerationConfig):
+class CreateChatCompletionConfig(_GenerationConfig, _RequestConfig, total=False):
     """Options for POST /chat/completions."""
 
-    audio: dict[str, Any] | None = None
-    frequency_penalty: float | None = None
-    function_call: str | dict[str, Any] | None = None
-    functions: list[dict[str, Any]] | None = None
-    logit_bias: dict[str, int] | None = None
-    logprobs: bool | None = None
-    max_completion_tokens: int | None = None
-    max_tokens: int | None = None
-    modalities: list[Literal["text", "audio"]] | None = None
-    n: int | None = None
-    prediction: dict[str, Any] | None = None
-    presence_penalty: float | None = None
-    reasoning_effort: str | None = None
-    response_format: dict[str, Any] | None = None
-    seed: int | None = None
-    stop: str | list[str] | None = None
-    verbosity: Literal["low", "medium", "high"] | None = None
-    web_search_options: dict[str, Any] | None = None
+    audio: dict[str, Any] | None
+    frequency_penalty: float | None
+    function_call: str | dict[str, Any] | None
+    functions: list[dict[str, Any]] | None
+    logit_bias: dict[str, int] | None
+    logprobs: bool | None
+    max_completion_tokens: int | None
+    max_tokens: int | None
+    modalities: list[Literal["text", "audio"]] | None
+    n: int | None
+    prediction: dict[str, Any] | None
+    presence_penalty: float | None
+    reasoning_effort: str | None
+    response_format: dict[str, Any] | None
+    seed: int | None
+    stop: str | list[str] | None
+    verbosity: Literal["low", "medium", "high"] | None
+    web_search_options: dict[str, Any] | None
 
 
-CreateChatCompletionConfigOrDict = CreateChatCompletionConfig | dict[str, Any]
+CreateChatCompletionConfigOrDict = CreateChatCompletionConfig
 
 
-class _CreateChatCompletionParameters(_BaseModel):
-    model: str
-    messages: list[ChatCompletionMessageParam]
-    config: CreateChatCompletionConfig | None = None
-
-
-class _Output(_BaseModel):
-    """Preserve provider-specific fields on generated content and events."""
-
-    model_config = ConfigDict(extra="allow")
-
-
-class ResponseContentPart(_Output):
+class ResponseContentPart(_BaseModel):
     type: str
     text: str | None = None
     refusal: str | None = None
@@ -375,7 +380,7 @@ class ResponseContentPart(_Output):
     logprobs: list[dict[str, Any]] | None = None
 
 
-class ResponseOutputItem(_Output):
+class ResponseOutputItem(_BaseModel):
     type: str
     id: str | None = None
     status: str | None = None
@@ -389,7 +394,7 @@ class ResponseOutputItem(_Output):
     encrypted_content: str | None = None
 
 
-class ResponseUsage(_Output):
+class ResponseUsage(_BaseModel):
     input_tokens: int
     output_tokens: int
     total_tokens: int
@@ -397,12 +402,12 @@ class ResponseUsage(_Output):
     output_tokens_details: dict[str, Any] | None = None
 
 
-class ResponseError(_Output):
+class ResponseError(_BaseModel):
     code: str | None = None
     message: str
 
 
-class Response(_APIResponse, _Output):
+class Response(_APIResponse):
     """Responses API result, also carried by lifecycle events in a stream."""
 
     object: Literal["response"]
@@ -420,16 +425,22 @@ class Response(_APIResponse, _Output):
     @property
     def output_text(self) -> str:
         """Concatenate the text parts of all output messages in order."""
+        if not isinstance(self.output, list):
+            return ""
         return "".join(
             part.text
             for item in self.output
-            if item.type == "message"
-            for part in item.content or []
-            if part.type == "output_text" and part.text is not None
+            if isinstance(item, ResponseOutputItem)
+            and item.type == "message"
+            and isinstance(item.content, list)
+            for part in item.content
+            if isinstance(part, ResponseContentPart)
+            and part.type == "output_text"
+            and isinstance(part.text, str)
         )
 
 
-class ResponseStreamEvent(_APIResponse, _Output):
+class ResponseStreamEvent(_APIResponse):
     """A named Responses event, including text, tool calls and final results."""
 
     type: str
@@ -449,12 +460,12 @@ class ResponseStreamEvent(_APIResponse, _Output):
     message: str | None = None
 
 
-class ChatCompletionFunction(_Output):
+class ChatCompletionFunction(_BaseModel):
     name: str | None = None
     arguments: str | None = None
 
 
-class ChatCompletionToolCall(_Output):
+class ChatCompletionToolCall(_BaseModel):
     index: int | None = None
     id: str | None = None
     type: str | None = None
@@ -462,7 +473,7 @@ class ChatCompletionToolCall(_Output):
     custom: dict[str, Any] | None = None
 
 
-class _ChatContent(_Output):
+class _ChatContent(_BaseModel):
     content: str | None = None
     refusal: str | None = None
     audio: dict[str, Any] | None = None
@@ -479,7 +490,7 @@ class ChatCompletionMessage(_ChatContent):
     annotations: list[dict[str, Any]] | None = None
 
 
-class _ChatChoice(_Output):
+class _ChatChoice(_BaseModel):
     index: int
     finish_reason: str | None = None
     logprobs: dict[str, Any] | None = None
@@ -493,7 +504,7 @@ class ChatCompletionChunkChoice(_ChatChoice):
     delta: ChatCompletionDelta
 
 
-class CompletionUsage(_Output):
+class CompletionUsage(_BaseModel):
     prompt_tokens: int
     completion_tokens: int
     total_tokens: int
@@ -501,7 +512,7 @@ class CompletionUsage(_Output):
     completion_tokens_details: dict[str, Any] | None = None
 
 
-class _ChatResult(_APIResponse, _Output):
+class _ChatResult(_APIResponse):
     id: str
     model: str
     created: int

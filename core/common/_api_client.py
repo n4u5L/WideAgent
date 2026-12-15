@@ -1,8 +1,7 @@
 """HTTP transport shared by synchronous and asynchronous API clients."""
 
-from collections.abc import AsyncGenerator, Generator, Iterator, Mapping
+from collections.abc import AsyncGenerator, Callable, Generator, Iterator, Mapping
 from contextlib import aclosing, closing
-from dataclasses import dataclass
 from typing import Any, Literal
 
 import httpx2
@@ -15,29 +14,12 @@ from .types import (
     HttpOptionsOrDict,
     HttpResponse,
     HttpRetryOptions,
+    _decode_dot_segment,
 )
 
-
-@dataclass
-class _HttpRequest:
-    headers: dict[str, str]
-    url: str
-    method: str
-    data: dict[str, object] | bytes
-    timeout: float | None = None
-
-    def build(self, client: httpx2.Client | httpx2.AsyncClient) -> httpx2.Request:
-        send_json = isinstance(self.data, dict) and (
-            bool(self.data) or self.method.lower() == "post"
-        )
-        return client.build_request(
-            method=self.method,
-            url=self.url,
-            headers=self.headers,
-            json=self.data if send_json else None,
-            content=self.data if isinstance(self.data, bytes) else None,
-            timeout=self.timeout,
-        )
+_Body = dict[str, object] | bytes
+_Params = Mapping[str, Any] | None
+_BuildRequest = Callable[[httpx2.Client | httpx2.AsyncClient], httpx2.Request]
 
 
 def _merge_headers(*sources: dict[str, str] | None) -> dict[str, str]:
@@ -49,7 +31,7 @@ def _merge_headers(*sources: dict[str, str] | None) -> dict[str, str]:
     return dict(headers.values())
 
 
-def _query_items(key: str, value: Any) -> Iterator[tuple[str, str]]:
+def _query_items(key: str, value: Any) -> Iterator[tuple[str, Any]]:
     """Use bracket notation for nested keys and repeated array elements."""
     if isinstance(value, Mapping):
         for name, item in value.items():
@@ -58,12 +40,32 @@ def _query_items(key: str, value: Any) -> Iterator[tuple[str, str]]:
         for item in value:
             yield from _query_items(f"{key}[]", item)
     elif value is not None:
-        yield key, str(value).lower() if isinstance(value, bool) else str(value)
+        yield key, value
 
 
-def _retry_args(options: HttpRetryOptions | None) -> dict[str, Any]:
+def _query_params(
+    params: _Params, extra: _Params, defaults: httpx2.QueryParams
+) -> httpx2.QueryParams | None:
+    """Protect API values and let httpx2 apply the client defaults."""
+    if not params and not extra:
+        return None
+    query = httpx2.QueryParams(
+        [pair for k, v in (extra or {}).items() for pair in _query_items(k, v)]
+    )
+    if not params:
+        return query
+
+    api = httpx2.QueryParams(params)
+    for source in (query, defaults):
+        for key in api.keys() & source.keys():
+            if source.get_list(key) != api.get_list(key):
+                raise ValueError(f"Cannot override API query parameter {key!r}.")
+    return api.merge(query) if query else api
+
+
+def _retry_args(options: HttpRetryOptions | None) -> dict[str, Any] | None:
     if options is None or options.attempts <= 1:
-        return {"stop": tenacity.stop_after_attempt(1), "reraise": True}
+        return None
 
     def should_retry(error: BaseException) -> bool:
         if isinstance(error, httpx2.HTTPStatusError):
@@ -74,7 +76,7 @@ def _retry_args(options: HttpRetryOptions | None) -> dict[str, Any]:
         "stop": tenacity.stop_after_attempt(options.attempts),
         "retry": tenacity.retry_if_exception(should_retry),
         "wait": tenacity.wait_exponential_jitter(
-            initial=options.initial_delay,
+            multiplier=options.initial_delay,
             max=options.max_delay,
             exp_base=options.exp_base,
             jitter=options.jitter,
@@ -86,10 +88,14 @@ def _retry_args(options: HttpRetryOptions | None) -> dict[str, Any]:
 class HttpClient:
     """Manage requests, retries and the lifetime of internally created clients.
 
-    Caller-supplied clients keep their own settings and must be closed by the caller.
+    Caller-supplied clients can share a connection pool and remain caller-owned.
+    Provider credentials are attached to individual requests. Redirects are disabled.
+    Pass a relative path and separate API params. Extra query settings cannot
+    change the values required by the API.
     """
 
-    _default_api_version: str
+    _default_api_version: str | None = None
+    _base_url_version: str | None = None  # Recognize this suffix without adding it.
     _stream_error_prefix = "API stream error"
 
     def _auth_headers(self) -> dict[str, str]:
@@ -109,22 +115,22 @@ class HttpClient:
         options = HttpOptions.model_validate(
             {} if http_options is None else http_options
         ).model_copy()
-        if options.base_url is None:
+        if not isinstance(options.base_url, httpx2.URL):
             raise ValueError("http_options.base_url is required.")
         self.base_url = options.base_url
+        # Keep escaped separators in gateway prefixes, e.g. /tenant%2Fname.
+        self._base_path = self.base_url.raw_path.decode("ascii").rstrip("/")
         self.is_default_api_version = options.api_version is None
-        options.api_version = options.api_version or self._default_api_version
+        if self.is_default_api_version:
+            options.api_version = self._default_api_version
+        auth_headers = self._auth_headers()
+        self._protected_headers = {"host"} | {name.lower() for name in auth_headers}
         options.headers = _merge_headers(
             {"Content-Type": "application/json"},
             options.headers,
-            self._auth_headers(),
+            auth_headers,
         )
         self._http_options = options
-        self._api_url = self._build_url(options)
-
-        retry_kwargs = _retry_args(options.retry_options)
-        self._retry = tenacity.Retrying(**retry_kwargs)
-        self._async_retry = tenacity.AsyncRetrying(**retry_kwargs)
 
         self._httpx_client = options.httpx_client
         self._async_httpx_client = options.httpx_async_client
@@ -141,195 +147,216 @@ class HttpClient:
 
     def _client_args(self, overrides: dict[str, Any] | None) -> dict[str, Any]:
         args = dict(overrides or {})
-        args["base_url"] = self._api_url
-        headers = httpx2.Headers(args.get("headers"))
-        headers.update(self._http_options.headers or {})
-        args["headers"] = headers
+        args["base_url"] = self.base_url
         args.setdefault("timeout", self._http_options.timeout_seconds)
         return args
 
-    def _build_url(self, options: HttpOptions, path: str = "") -> str:
-        base_url = options.base_url or self.base_url
+    def _build_url(self, options: HttpOptions, path: str) -> httpx2.URL:
+        if "?" in path or "#" in path:
+            raise ValueError("Pass query parameters via params and omit fragments.")
+        if path.startswith("//") or "\\" in path or not path.isprintable():
+            raise ValueError(
+                "API path cannot start with // or contain backslashes or controls."
+            )
+        path = path.removeprefix("/")
+        if ":" in path.partition("/")[0] or path != path.strip(" "):
+            raise ValueError("Expected a relative API path without surrounding spaces.")
+        if any(_decode_dot_segment(part) in (".", "..") for part in path.split("/")):
+            raise ValueError("API path must not contain dot segments.")
+        return self.base_url.copy_with(path=self._api_path(options, path))
+
+    def _api_path(self, options: HttpOptions, path: str) -> str:
+        prefix = self._base_path
         version = options.api_version
         if options.base_url_resource_scope == "COLLECTION":
             version = None
-        else:
-            # Replace an existing version when a request overrides the default.
-            suffix = httpx2.URL(base_url).path.rsplit("/", 1)[-1]
-            if suffix and suffix in (self._http_options.api_version, version):
-                base_url = base_url.removesuffix(f"/{suffix}")
+        elif version:
+            suffix = prefix.rsplit("/", 1)[-1]
+            if suffix in (
+                version,
+                self._http_options.api_version,
+                self._base_url_version,
+            ):
+                prefix = prefix.removesuffix(f"/{suffix}")
 
-        path = path.lstrip("/")
         if "{api_version}" in path:
             if not version:
                 path = path.replace("{api_version}/", "").replace("/{api_version}", "")
             path = path.replace("{api_version}", version or "")
         elif version:
-            base_url = f"{base_url}/{version}"
-        return f"{base_url}/{path}" if path else base_url
+            prefix = f"{prefix}/{version}"
+        return f"{prefix}/{path}" if path else prefix
 
-    def _build_request(
+    def _request_options(self, overrides: HttpOptionsOrDict | None) -> HttpOptions:
+        """Merge only request overrides and keep the client's defaults intact."""
+        defaults = self._http_options
+        if overrides is None:
+            return defaults
+
+        patch = HttpOptions.model_validate(overrides)
+        if patch.base_url not in (None, self.base_url):
+            raise ValueError("base_url cannot be changed per request.")
+        for name in patch.headers or ():
+            if name.lower() in self._protected_headers:
+                raise ValueError(f"{name} cannot be set per request.")
+
+        updates = {key: value for key, value in patch if value is not None}
+        if patch.headers is not None:
+            updates["headers"] = _merge_headers(defaults.headers, patch.headers)
+        if patch.extra_query is not None:
+            updates["extra_query"] = (defaults.extra_query or {}) | patch.extra_query
+        return defaults.model_copy(update=updates)
+
+    def _headers_and_body(
+        self, method: str, data: _Body, options: HttpOptions
+    ) -> tuple[dict[str, str] | None, _Body]:
+        """Apply provider-specific headers and body options before serialization."""
+        if options.extra_body and method.lower() != "get" and isinstance(data, dict):
+            extra = options.extra_body
+            defaults = self._http_options.extra_body
+            if defaults and extra is not defaults:
+                extra = defaults | extra
+            data = data | extra
+        return options.headers, data
+
+    def _prepare_request(
         self,
-        http_method: str,
+        method: str,
         path: str,
-        request_dict: dict[str, object],
-        http_options: HttpOptionsOrDict | None = None,
-    ) -> _HttpRequest:
-        """Build a request without sending it or changing the client defaults."""
-        options = self._http_options
-        request_headers = None
-        if http_options is not None:
-            patch = HttpOptions.model_validate(http_options)
-            updates = {key: value for key, value in patch if value is not None}
-            request_headers = updates.pop("headers", None)
-            options = options.model_copy(update=updates)
-
+        data: _Body,
+        overrides: HttpOptionsOrDict | None,
+        params: _Params,
+    ) -> tuple[_BuildRequest, HttpRetryOptions | None]:
+        """Validate now, then build once using the sending client's defaults."""
+        options = self._request_options(overrides)
         url = self._build_url(options, path)
-        if options.extra_query:
-            query = {**(self._http_options.extra_query or {}), **options.extra_query}
-            pairs = tuple(pair for k, v in query.items() for pair in _query_items(k, v))
-            if pairs:
-                url = str(httpx2.URL(url).copy_merge_params(pairs))
+        headers, data = self._headers_and_body(method, data, options)
+        send_json = isinstance(data, dict) and (bool(data) or method.lower() == "post")
 
-        request = _HttpRequest(
-            headers=_merge_headers(options.headers, request_headers),
-            url=url,
-            method=http_method,
-            data=request_dict,
-            timeout=options.timeout_seconds,
-        )
-        self._prepare_request(request, options)
-        return request
+        def build(client: httpx2.Client | httpx2.AsyncClient) -> httpx2.Request:
+            return client.build_request(
+                method=method,
+                url=url,
+                params=_query_params(params, options.extra_query, client.params),
+                headers=headers,
+                json=data if send_json else None,
+                content=data if isinstance(data, bytes) else None,
+                timeout=options.timeout_seconds,
+            )
 
-    def _prepare_request(self, request: _HttpRequest, options: HttpOptions) -> None:
-        """Apply provider-specific headers and body options before sending."""
-        if (
-            options.extra_body
-            and request.method.lower() != "get"
-            and isinstance(request.data, dict)
-        ):
-            request.data = {
-                **request.data,
-                **(self._http_options.extra_body or {}),
-                **options.extra_body,
-            }
-
-    def _request_once(
-        self, http_request: _HttpRequest, stream: bool = False
-    ) -> httpx2.Response:
-        """Send one HTTP request and raise on an unsuccessful response."""
-        if self._httpx_client is None:
-            raise RuntimeError("This client only supports asynchronous requests.")
-        request = http_request.build(self._httpx_client)
-        response = self._httpx_client.send(request, stream=stream)
-        if stream and not response.is_success:
-            # Preserve the error body and release the connection before retrying.
-            try:
-                response.read()
-            finally:
-                response.close()
-        response.raise_for_status()
-        return response
-
-    async def _async_request_once(
-        self, http_request: _HttpRequest, stream: bool = False
-    ) -> httpx2.Response:
-        if self._async_httpx_client is None:
-            raise RuntimeError("This client only supports synchronous requests.")
-        request = http_request.build(self._async_httpx_client)
-        response = await self._async_httpx_client.send(request, stream=stream)
-        if stream and not response.is_success:
-            try:
-                await response.aread()
-            finally:
-                await response.aclose()
-        response.raise_for_status()
-        return response
+        return build, options.retry_options
 
     def _request(
         self,
-        http_request: _HttpRequest,
-        http_options: HttpOptions | None = None,
+        build: _BuildRequest,
+        retry_options: HttpRetryOptions | None,
+        *,
         stream: bool = False,
     ) -> httpx2.Response:
-        """Use the request's retry policy when supplied, otherwise the client's."""
-        retry = self._retry
-        if http_options is not None and http_options.retry_options is not None:
-            retry = tenacity.Retrying(**_retry_args(http_options.retry_options))
-        return retry(self._request_once, http_request, stream)
+        client = self._httpx_client
+        if client is None:
+            raise RuntimeError("This client only supports asynchronous requests.")
+        # JSON and byte bodies are buffered by httpx2 and can be sent again.
+        request = build(client)
+
+        def send() -> httpx2.Response:
+            response = client.send(request, stream=stream, follow_redirects=False)
+            if stream and not response.is_success:
+                # Preserve the error body and release the connection before retrying.
+                with closing(response):
+                    response.read()
+            return response.raise_for_status()
+
+        retry = _retry_args(retry_options)
+        return tenacity.Retrying(**retry)(send) if retry else send()
 
     async def _async_request(
         self,
-        http_request: _HttpRequest,
-        http_options: HttpOptions | None = None,
+        build: _BuildRequest,
+        retry_options: HttpRetryOptions | None,
+        *,
         stream: bool = False,
     ) -> httpx2.Response:
-        if http_options is not None and http_options.retry_options is not None:
-            retry = tenacity.AsyncRetrying(**_retry_args(http_options.retry_options))
-        else:
-            # Concurrent tasks on the same thread need independent retry state.
-            retry = self._async_retry.copy()
-        return await retry(self._async_request_once, http_request, stream)
+        client = self._async_httpx_client
+        if client is None:
+            raise RuntimeError("This client only supports synchronous requests.")
+        request = build(client)
+
+        async def send() -> httpx2.Response:
+            response = await client.send(request, stream=stream, follow_redirects=False)
+            if stream and not response.is_success:
+                async with aclosing(response):
+                    await response.aread()
+            return response.raise_for_status()
+
+        retry = _retry_args(retry_options)
+        if retry is None:
+            return await send()
+        return await tenacity.AsyncRetrying(**retry)(send)
 
     def request(
         self,
         http_method: str,
         path: str,
-        request_dict: dict[str, object],
+        request_dict: _Body,
         http_options: HttpOptionsOrDict | None = None,
+        *,
+        params: _Params = None,
     ) -> HttpResponse:
         """Send a synchronous request and return the response headers and text."""
-        if isinstance(http_options, dict):
-            http_options = HttpOptions.model_validate(http_options)
-        http_request = self._build_request(
-            http_method, path, request_dict, http_options
+        build, retry = self._prepare_request(
+            http_method, path, request_dict, http_options, params
         )
-        response = self._request(http_request, http_options, stream=False)
+        response = self._request(build, retry)
         return HttpResponse(headers=dict(response.headers), body=response.text)
 
     async def async_request(
         self,
         http_method: str,
         path: str,
-        request_dict: dict[str, object],
+        request_dict: _Body,
         http_options: HttpOptionsOrDict | None = None,
+        *,
+        params: _Params = None,
     ) -> HttpResponse:
-        if isinstance(http_options, dict):
-            http_options = HttpOptions.model_validate(http_options)
-        http_request = self._build_request(
-            http_method, path, request_dict, http_options
+        build, retry = self._prepare_request(
+            http_method, path, request_dict, http_options, params
         )
-        response = await self._async_request(http_request, http_options, stream=False)
+        response = await self._async_request(build, retry)
         return HttpResponse(headers=dict(response.headers), body=response.text)
 
     def request_streamed(
         self,
         http_method: str,
         path: str,
-        request_dict: dict[str, object],
+        request_dict: _Body,
         http_options: HttpOptionsOrDict | None = None,
+        *,
+        params: _Params = None,
     ) -> Generator[HttpResponse, None, None]:
         """Retry only the initial request and release the stream on early exit."""
-        if isinstance(http_options, dict):
-            http_options = HttpOptions.model_validate(http_options)
-        request = self._build_request(http_method, path, request_dict, http_options)
-        with closing(self._request(request, http_options, stream=True)) as response:
+        build, retry = self._prepare_request(
+            http_method, path, request_dict, http_options, params
+        )
+        with closing(self._request(build, retry, stream=True)) as response:
             yield from EventStream(response, self._stream_error_prefix)
 
     async def async_request_streamed(
         self,
         http_method: str,
         path: str,
-        request_dict: dict[str, object],
+        request_dict: _Body,
         http_options: HttpOptionsOrDict | None = None,
+        *,
+        params: _Params = None,
     ) -> AsyncGenerator[HttpResponse, None]:
-        if isinstance(http_options, dict):
-            http_options = HttpOptions.model_validate(http_options)
-        request = self._build_request(http_method, path, request_dict, http_options)
+        build, retry = self._prepare_request(
+            http_method, path, request_dict, http_options, params
+        )
 
         async def events() -> AsyncGenerator[HttpResponse, None]:
             # Acquire the connection only when the caller starts iterating.
-            response = await self._async_request(request, http_options, stream=True)
+            response = await self._async_request(build, retry, stream=True)
             async with aclosing(response):
                 async for event in EventStream(response, self._stream_error_prefix):
                     yield event

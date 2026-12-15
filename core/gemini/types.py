@@ -1,48 +1,69 @@
-"""Pydantic models and input types for the Gemini client."""
+"""Response models and request dictionaries for the Gemini client."""
 
-import sys
 import warnings
-from collections.abc import Callable
+from base64 import urlsafe_b64encode
+from collections.abc import Callable, Iterator, Sequence
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Any
+from typing import Annotated, Any, TypedDict
 
-from pydantic import (
-    Field,
-    PlainSerializer,
-    PrivateAttr,
-    ValidationInfo,
-    field_validator,
-    model_validator,
-)
+from pydantic import Field, PlainSerializer, PrivateAttr
 from pydantic.alias_generators import to_camel
 
-from ..common.types import (
-    CamelCaseModel as _BaseModel,
-    HttpOptions as HttpOptions,
-    HttpOptionsOrDict as HttpOptionsOrDict,
-    HttpResponse as HttpResponse,
-    HttpRetryOptions as HttpRetryOptions,
-)
+from ..common import types as _common
+from ..common.types import CamelCaseModel as _BaseModel
+
+HttpOptions = _common.HttpOptions
+HttpOptionsOrDict = _common.HttpOptionsOrDict
+HttpOptionsParam = _common.HttpOptionsParam
+HttpResponse = _common.HttpResponse
+HttpRetryOptions = _common.HttpRetryOptions
+HttpRetryOptionsParam = _common.HttpRetryOptionsParam
+
+# These fields contain user data whose keys and explicit nulls must survive.
+_OPAQUE_FIELDS = {
+    "args",
+    "response",
+    "partMetadata",
+    "parameters",
+    "parametersJsonSchema",
+    "responseJsonSchema",
+    "mcpServers",
+    "labels",
+}
 
 
-def _api_fields(value: Any) -> Any:
+def _api_fields(value: Any, *, parent: str = "") -> Any:
     """Convert nested API field names while leaving user payloads untouched."""
-    if isinstance(value, list):
+    if isinstance(value, _BaseModel):
+        return value.model_dump(mode="json", by_alias=True, exclude_none=True)
+    if isinstance(value, bytes):
+        return urlsafe_b64encode(value).decode("ascii")
+    if isinstance(value, Sequence) and not isinstance(value, str):
         return [_api_fields(item) for item in value]
     if isinstance(value, dict):
-        return {
-            to_camel(key): _api_fields(item)
-            for key, item in value.items()
-            if item is not None
-        }
+        result = {}
+        for key, item in value.items():
+            if item is None:
+                continue
+            name = to_camel(key)
+            if name in _OPAQUE_FIELDS:
+                result[name] = item
+            elif name == "mediaProcessing" and isinstance(item, str):
+                result[name] = MediaProcessing(item).value
+            elif isinstance(item, str) and (
+                name in ("thoughtSignature", "continuationToken")
+                or (parent == "inlineData" and name == "data")
+            ):
+                # Already encoded. Match the URL-safe alphabet used for bytes.
+                result[name] = item.replace("+", "-").replace("/", "_")
+            else:
+                result[name] = _api_fields(item, parent=name)
+        return result
     return value
 
 
-# Only use this for API-defined fields. Argument, result and schema keys are opaque.
-_ApiFields = Annotated[
-    dict[str, Any], PlainSerializer(_api_fields, when_used="json")
-]
+_ApiFields = Annotated[dict[str, Any], PlainSerializer(_api_fields, when_used="json")]
 
 
 class Blob(_BaseModel):
@@ -185,164 +206,206 @@ class Content(_BaseModel):
     parts: list[Part] | None = None
 
 
-PartUnion = str | Part | FileData
-ContentUnion = Content | PartUnion | list[PartUnion]
-ContentListUnion = Content | PartUnion | list[ContentUnion]
-PartUnionDict = PartUnion | dict[str, Any]
-ContentUnionDict = Content | PartUnionDict | list[PartUnionDict]
-ContentListUnionDict = ContentUnionDict | list[ContentUnionDict]
+class BlobParam(TypedDict, total=False):
+    data: bytes | str | None
+    mime_type: str | None
+    display_name: str | None
 
 
-class ThinkingConfig(_BaseModel):
-    include_thoughts: bool | None = None
-    thinking_budget: int | None = None
-    thinking_level: str | None = None
+class FileDataParam(TypedDict, total=False):
+    file_uri: str | None
+    mime_type: str | None
+    display_name: str | None
 
 
-class SafetySetting(_BaseModel):
-    category: str | None = None
-    threshold: str | None = None
+class FunctionCallParam(TypedDict, total=False):
+    id: str | None
+    name: str | None
+    args: dict[str, Any] | None
 
 
-class FunctionDeclaration(_BaseModel):
-    name: str | None = None
-    description: str | None = None
-    parameters: dict[str, Any] | None = None
-    parameters_json_schema: dict[str, Any] | None = None
-    response: dict[str, Any] | None = None
-    response_json_schema: dict[str, Any] | None = None
-    behavior: str | None = None
+class FunctionResponsePartParam(TypedDict, total=False):
+    inline_data: FunctionResponseBlob | BlobParam | None
+    file_data: FunctionResponseFileData | FileDataParam | None
+    media_processing: MediaProcessing | str | None
+    media_resolution: dict[str, Any] | None
+    video_metadata: dict[str, Any] | None
+    document_metadata: dict[str, Any] | None
+    spreadsheet_metadata: dict[str, Any] | None
+    audio_metadata: dict[str, Any] | None
 
 
-class Tool(_BaseModel):
-    function_declarations: list[FunctionDeclaration] | None = None
-    code_execution: _ApiFields | None = None
-    google_search: _ApiFields | None = None
-    google_search_retrieval: _ApiFields | None = None
-    google_maps: _ApiFields | None = None
-    url_context: _ApiFields | None = None
-    computer_use: _ApiFields | None = None
-    file_search: _ApiFields | None = None
-    mcp_servers: list[dict[str, Any]] | None = None
+class FunctionResponseParam(TypedDict, total=False):
+    id: str | None
+    name: str | None
+    response: dict[str, Any] | None
+    parts: Sequence[FunctionResponsePartParam | FunctionResponsePart] | None
+    will_continue: bool | None
+    scheduling: str | None
 
 
-class FunctionCallingConfig(_BaseModel):
-    mode: str | None = None
-    allowed_function_names: list[str] | None = None
+class ToolCallParam(TypedDict, total=False):
+    id: str | None
+    tool_type: str | None
+    tool_name: str | None
+    args: dict[str, Any] | None
+
+
+class ToolResponseParam(TypedDict, total=False):
+    id: str | None
+    tool_type: str | None
+    response: dict[str, Any] | None
+
+
+class PartParam(TypedDict, total=False):
+    text: str | None
+    thought: bool | None
+    thought_signature: bytes | str | None
+    inline_data: BlobParam | Blob | None
+    file_data: FileDataParam | FileData | None
+    function_call: FunctionCallParam | FunctionCall | None
+    function_response: FunctionResponseParam | FunctionResponse | None
+    executable_code: dict[str, Any] | None
+    code_execution_result: dict[str, Any] | None
+    tool_call: ToolCallParam | ToolCall | None
+    tool_response: ToolResponseParam | ToolResponse | None
+    part_metadata: dict[str, Any] | None
+    media_resolution: dict[str, Any] | None
+    video_metadata: dict[str, Any] | None
+    audio_transcription: dict[str, Any] | None
+    media_processing: MediaProcessing | str | None
+    speech_metadata: dict[str, Any] | None
+    document_metadata: dict[str, Any] | None
+    spreadsheet_metadata: dict[str, Any] | None
+    audio_metadata: dict[str, Any] | None
+    image_metadata: dict[str, Any] | None
+
+
+class ContentParam(TypedDict, total=False):
+    role: str | None
+    parts: Sequence[PartParam | Part] | None
+
+
+PartUnion = str | Part | FileData | PartParam | FileDataParam
+ContentUnion = Content | ContentParam | PartUnion | Sequence[PartUnion]
+ContentListUnion = ContentUnion | Sequence[ContentUnion]
+PartUnionDict = PartUnion
+ContentUnionDict = ContentUnion
+ContentListUnionDict = ContentListUnion
+
+
+class ThinkingConfig(TypedDict, total=False):
+    include_thoughts: bool | None
+    thinking_budget: int | None
+    thinking_level: str | None
+
+
+class SafetySetting(TypedDict, total=False):
+    category: str | None
+    threshold: str | None
+
+
+class FunctionDeclaration(TypedDict, total=False):
+    name: str | None
+    description: str | None
+    parameters: dict[str, Any] | None
+    parameters_json_schema: dict[str, Any] | None
+    response: dict[str, Any] | None
+    response_json_schema: dict[str, Any] | None
+    behavior: str | None
+
+
+class Tool(TypedDict, total=False):
+    function_declarations: list[FunctionDeclaration] | None
+    code_execution: dict[str, Any] | None
+    google_search: dict[str, Any] | None
+    google_search_retrieval: dict[str, Any] | None
+    google_maps: dict[str, Any] | None
+    url_context: dict[str, Any] | None
+    computer_use: dict[str, Any] | None
+    file_search: dict[str, Any] | None
+    mcp_servers: list[dict[str, Any]] | None
+
+
+class FunctionCallingConfig(TypedDict, total=False):
+    mode: str | None
+    allowed_function_names: list[str] | None
 
 
 DEFAULT_MAX_REMOTE_CALLS = 10
 
 
-class AutomaticFunctionCallingConfig(_BaseModel):
+class AutomaticFunctionCallingConfig(TypedDict, total=False):
     """Client-side limits for running Python tools during generation."""
 
-    disable: bool | None = None
-    maximum_remote_calls: int | None = DEFAULT_MAX_REMOTE_CALLS
-    ignore_call_history: bool | None = None
+    disable: bool | None
+    maximum_remote_calls: int | None
+    ignore_call_history: bool | None
 
 
-class ToolConfig(_BaseModel):
-    function_calling_config: FunctionCallingConfig | None = None
-    retrieval_config: _ApiFields | None = None
-    include_server_side_tool_invocations: bool | None = None
+class ToolConfig(TypedDict, total=False):
+    function_calling_config: FunctionCallingConfig | None
+    retrieval_config: dict[str, Any] | None
+    include_server_side_tool_invocations: bool | None
 
 
-class ImageConfig(_BaseModel):
-    aspect_ratio: str | None = None
-    image_size: str | None = None
-    background: str | None = None
-    task: str | None = None
+class ImageConfig(TypedDict, total=False):
+    aspect_ratio: str | None
+    image_size: str | None
+    background: str | None
+    task: str | None
 
 
-class GenerateContentConfig(_BaseModel):
+class GenerateContentConfig(TypedDict, total=False):
     """Generation settings, request-level fields and local client options."""
 
-    http_options: HttpOptions | None = None
-    should_return_http_response: bool | None = None
-    automatic_function_calling: AutomaticFunctionCallingConfig | None = None
-    automatic_continuation: bool | None = None
+    http_options: HttpOptionsOrDict | None
+    should_return_http_response: bool | None
+    automatic_function_calling: AutomaticFunctionCallingConfig | None
+    automatic_continuation: bool | None
 
-    system_instruction: ContentUnion | None = None
-    safety_settings: list[SafetySetting] | None = None
-    tools: list[Tool | Callable[..., Any]] | None = None
-    tool_config: ToolConfig | None = None
-    labels: dict[str, str] | None = None
-    cached_content: str | None = None
-    service_tier: str | None = None
-    continuation_token: bytes | None = None
-    store: bool | None = None
-    cache_control: _ApiFields | None = None
+    system_instruction: ContentUnion | None
+    safety_settings: list[SafetySetting] | None
+    tools: list[Tool | Callable[..., Any]] | None
+    tool_config: ToolConfig | None
+    labels: dict[str, str] | None
+    cached_content: str | None
+    service_tier: str | None
+    continuation_token: bytes | str | None
+    store: bool | None
+    cache_control: dict[str, Any] | None
 
-    temperature: float | None = None
-    top_p: float | None = None
-    top_k: float | None = None
-    candidate_count: int | None = None
-    max_output_tokens: int | None = None
-    stop_sequences: list[str] | None = None
-    response_logprobs: bool | None = None
-    logprobs: int | None = None
-    presence_penalty: float | None = None
-    frequency_penalty: float | None = None
-    seed: int | None = None
-    response_mime_type: str | None = None
-    response_schema: Any = None
-    response_json_schema: dict[str, Any] | None = None
-    response_modalities: list[str] | None = None
-    media_resolution: str | None = None
-    speech_config: str | _ApiFields | None = None
-    thinking_config: ThinkingConfig | None = None
-    image_config: ImageConfig | None = None
-    enable_enhanced_civic_answers: bool | None = None
-    audio_transcription_config: _ApiFields | None = None
-
-    @field_validator("tools", mode="before")
-    @classmethod
-    def _normalize_mcp_tools(cls, tools: Any) -> Any:
-        # MCP is optional. Its objects can only be present if it is already loaded.
-        if "mcp" not in sys.modules or not isinstance(tools, (list, tuple)):
-            return tools
-        session = getattr(sys.modules["mcp"], "ClientSession", ())
-        spec = getattr(sys.modules.get("mcp.types"), "Tool", ())
-        result = []
-        for tool in tools:
-            if isinstance(tool, session):
-                raise ValueError(
-                    "MCP sessions are not supported in synchronous methods."
-                )
-            if isinstance(tool, spec):
-                schema = getattr(tool, "input_schema", None)
-                declaration = FunctionDeclaration(
-                    name=tool.name,
-                    description=tool.description,
-                    parameters_json_schema=tool.inputSchema if schema is None else schema,
-                )
-                tool = Tool(function_declarations=[declaration])
-            result.append(tool)
-        return result
+    temperature: float | None
+    top_p: float | None
+    top_k: float | None
+    candidate_count: int | None
+    max_output_tokens: int | None
+    stop_sequences: list[str] | None
+    response_logprobs: bool | None
+    logprobs: int | None
+    presence_penalty: float | None
+    frequency_penalty: float | None
+    seed: int | None
+    response_mime_type: str | None
+    response_schema: Any
+    response_json_schema: dict[str, Any] | None
+    response_modalities: list[str] | None
+    media_resolution: str | None
+    speech_config: str | dict[str, Any] | None
+    thinking_config: ThinkingConfig | None
+    image_config: ImageConfig | None
+    enable_enhanced_civic_answers: bool | None
+    audio_transcription_config: dict[str, Any] | None
 
 
-GenerateContentConfigOrDict = GenerateContentConfig | dict[str, Any]
+GenerateContentConfigOrDict = GenerateContentConfig
 
 
-class _GenerateContentParameters(_BaseModel):
-    """Arguments shared by generateContent and streamGenerateContent."""
-
-    model: str | None = None
-    contents: ContentListUnion | None = None
-    config: GenerateContentConfig | None = None
+class GetModelConfig(TypedDict, total=False):
+    http_options: HttpOptionsOrDict | None
 
 
-class GetModelConfig(_BaseModel):
-    http_options: HttpOptions | None = None
-
-
-GetModelConfigOrDict = GetModelConfig | dict[str, Any]
-
-
-class _GetModelParameters(_BaseModel):
-    model: str
-    config: GetModelConfig | None = None
+GetModelConfigOrDict = GetModelConfig
 
 
 class TunedModelInfo(_BaseModel):
@@ -370,34 +433,18 @@ class Model(_BaseModel):
     top_k: int | None = None
     thinking: bool | None = None
 
-    @model_validator(mode="before")
-    @classmethod
-    def _collect_tuning_info(cls, value: Any, info: ValidationInfo) -> Any:
-        if info.context != "api_response" or not isinstance(value, dict):
-            return value
-        # The tunedModels endpoints put these fields directly on each model.
-        keys = ("baseModel", "createTime", "updateTime")
-        tuning = {key: value[key] for key in keys if key in value}
-        if tuning and "tunedModelInfo" not in value and "tuned_model_info" not in value:
-            return {**value, "tunedModelInfo": tuning}
-        return value
 
-
-class ListModelsConfig(_BaseModel):
+class ListModelsConfig(TypedDict, total=False):
     """Select base models by default, or tuned models with query_base=False."""
 
-    http_options: HttpOptions | None = None
-    page_size: int | None = None
-    page_token: str | None = None
-    filter: str | None = None
-    query_base: bool | None = None
+    http_options: HttpOptionsOrDict | None
+    page_size: int | None
+    page_token: str | None
+    filter: str | None
+    query_base: bool | None
 
 
-ListModelsConfigOrDict = ListModelsConfig | dict[str, Any]
-
-
-class _ListModelsParameters(_BaseModel):
-    config: ListModelsConfig | None = None
+ListModelsConfigOrDict = ListModelsConfig
 
 
 class ListModelsResponse(_BaseModel):
@@ -405,33 +452,17 @@ class ListModelsResponse(_BaseModel):
     next_page_token: str | None = None
     models: list[Model] = Field(default_factory=list)
 
-    @model_validator(mode="before")
-    @classmethod
-    def _extract_models(cls, value: Any, info: ValidationInfo) -> Any:
-        if info.context != "api_response" or not isinstance(value, dict):
-            return value
-        for key in ("models", "tunedModels", "publisherModels"):
-            if value.get(key) is not None:
-                return {**value, "models": value[key]}
-        return {**value, "models": []}
 
-
-class CountTokensConfig(_BaseModel):
+class CountTokensConfig(TypedDict, total=False):
     """Token counting options. The Gemini Developer API supports HTTP overrides only."""
 
-    http_options: HttpOptions | None = None
-    system_instruction: ContentUnion | None = None
-    tools: list[Tool] | None = None
-    generation_config: dict[str, Any] | None = None
+    http_options: HttpOptionsOrDict | None
+    system_instruction: ContentUnion | None
+    tools: list[Tool] | None
+    generation_config: dict[str, Any] | None
 
 
-CountTokensConfigOrDict = CountTokensConfig | dict[str, Any]
-
-
-class _CountTokensParameters(_BaseModel):
-    model: str
-    contents: ContentListUnion
-    config: CountTokensConfig | None = None
+CountTokensConfigOrDict = CountTokensConfig
 
 
 class CountTokensResponse(_BaseModel):
@@ -472,9 +503,9 @@ class GroundingChunkMapsPlaceAnswerSourcesAuthorAttribution(_BaseModel):
 
 
 class GroundingChunkMapsPlaceAnswerSourcesReviewSnippet(_BaseModel):
-    author_attribution: (
-        GroundingChunkMapsPlaceAnswerSourcesAuthorAttribution | None
-    ) = None
+    author_attribution: GroundingChunkMapsPlaceAnswerSourcesAuthorAttribution | None = (
+        None
+    )
     flag_content_uri: str | None = None
     google_maps_uri: str | None = None
     relative_publish_time_description: str | None = None
@@ -484,13 +515,13 @@ class GroundingChunkMapsPlaceAnswerSourcesReviewSnippet(_BaseModel):
 
 
 class GroundingChunkMapsPlaceAnswerSources(_BaseModel):
-    review_snippet: (
-        list[GroundingChunkMapsPlaceAnswerSourcesReviewSnippet] | None
-    ) = None
+    review_snippet: list[GroundingChunkMapsPlaceAnswerSourcesReviewSnippet] | None = (
+        None
+    )
     flag_content_uri: str | None = None
-    review_snippets: (
-        list[GroundingChunkMapsPlaceAnswerSourcesReviewSnippet] | None
-    ) = None
+    review_snippets: list[GroundingChunkMapsPlaceAnswerSourcesReviewSnippet] | None = (
+        None
+    )
 
 
 class GroundingChunkMapsRoute(_BaseModel):
@@ -679,22 +710,40 @@ class GenerateContentResponse(_BaseModel):
 
     @property
     def initial_prompt_token_count(self) -> int | None:
-        if self.usage_metadata is None:
+        if not isinstance(self.usage_metadata, GenerateContentResponseUsageMetadata):
             return None
         return self.usage_metadata.initial_prompt_token_count
 
     @property
-    def parts(self) -> list[Part] | None:
-        if not self.candidates or self.candidates[0].content is None:
+    def _first_candidate(self) -> Candidate | None:
+        if not isinstance(self.candidates, list) or not self.candidates:
             return None
-        return self.candidates[0].content.parts
+        first = self.candidates[0]
+        return first if isinstance(first, Candidate) else None
+
+    @property
+    def _first_content(self) -> Content | None:
+        first = self._first_candidate
+        if first is None or not isinstance(first.content, Content):
+            return None
+        return first.content
+
+    @property
+    def parts(self) -> list[Part] | None:
+        content = self._first_content
+        if content is None or not isinstance(content.parts, list):
+            return None
+        return content.parts
+
+    def _valid_parts(self) -> Iterator[Part]:
+        return (part for part in self.parts or () if isinstance(part, Part))
 
     @property
     def text(self) -> str | None:
         texts = [
             part.text
-            for part in self.parts or ()
-            if part.text is not None and not part.thought
+            for part in self._valid_parts()
+            if isinstance(part.text, str) and not part.thought
         ]
         return "".join(texts) if texts else None
 
@@ -702,21 +751,21 @@ class GenerateContentResponse(_BaseModel):
     def function_calls(self) -> list[FunctionCall] | None:
         calls = [
             part.function_call
-            for part in self.parts or ()
-            if part.function_call is not None
+            for part in self._valid_parts()
+            if isinstance(part.function_call, FunctionCall)
         ]
         return calls or None
 
     @property
     def executable_code(self) -> str | None:
-        for part in self.parts or ():
-            if part.executable_code is not None:
+        for part in self._valid_parts():
+            if isinstance(part.executable_code, dict):
                 return part.executable_code.get("code")
         return None
 
     @property
     def code_execution_result(self) -> str | None:
-        for part in self.parts or ():
-            if part.code_execution_result is not None:
+        for part in self._valid_parts():
+            if isinstance(part.code_execution_result, dict):
                 return part.code_execution_result.get("output")
         return None

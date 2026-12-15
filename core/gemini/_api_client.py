@@ -4,7 +4,7 @@ import math
 from copy import deepcopy
 from typing import Any
 
-from ..common._api_client import HttpClient, _HttpRequest, _merge_headers
+from ..common._api_client import HttpClient, _Body, _merge_headers
 from .types import HttpOptions
 
 
@@ -31,19 +31,18 @@ class BaseApiClient(HttpClient):
     def _auth_headers(self) -> dict[str, str]:
         return {"x-goog-api-key": self.api_key}
 
-    def _prepare_request(self, request: _HttpRequest, options: HttpOptions) -> None:
-        if request.timeout:
-            request.headers = _merge_headers(
-                {"X-Server-Timeout": str(math.ceil(request.timeout))}, request.headers
+    def _headers_and_body(
+        self, method: str, data: _Body, options: HttpOptions
+    ) -> tuple[dict[str, str] | None, _Body]:
+        headers = options.headers
+        if timeout := options.timeout_seconds:
+            headers = _merge_headers(
+                {"X-Server-Timeout": str(math.ceil(timeout))}, headers
             )
 
-        if isinstance(request.data, dict):
-            # Routing fields such as _url and _query are already encoded in path.
-            data = {
-                key: value
-                for key, value in request.data.items()
-                if not key.startswith("_")
-            }
-            request.data = (
-                _merge_body(data, options.extra_body) if options.extra_body else data
-            )
+        if isinstance(data, dict):
+            # Routing metadata is separate from the JSON body.
+            data = {k: v for k, v in data.items() if not k.startswith("_")}
+            if options.extra_body:
+                data = _merge_body(data, options.extra_body)
+        return headers, data
