@@ -3,6 +3,8 @@
 以下路径均相对于 `web/`。技术栈为 TypeScript、Solid.js、SCSS 和 Vite。
 后端尚未设计。Web 展示组件应独立于连接方式和通信协议。
 
+[人工接管模型](../docs/web-tensor.md) 对照 RikkaHub Android 的产品行为与 tweb 的实现机制，列出候选职责、判别场景和验证入口。模型中的分工与时间预算供评估，尚未定稿。
+
 ## 依赖管理
 
 - `web/` 是独立的 npm 工程。在此目录执行 npm 命令，统一维护 `package.json`、`package-lock.json` 和 `tsconfig.json`。
