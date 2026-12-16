@@ -2,27 +2,24 @@ import { createMemo, createSignal, onCleanup, onMount, type JSX, type Ref } from
 import '../../helpers/animationLevel'
 import styles from './autoHeight.module.scss'
 
-export interface AutoHeightProps {
+
+export const AutoHeight = (props: {
   ref?: Ref<HTMLDivElement>
   children: JSX.Element
   overflowHidden?: boolean
   outerClass?: string
   hasTransition?: boolean
-}
-
-export function AutoHeight(props: AutoHeightProps) {
-  let inner!: HTMLDivElement
+}) => {
+  let contentRef!: HTMLDivElement
   const [height, setHeight] = createSignal<number>()
-  // 首次测量前和禁用过渡时由内容自然撑开。高度为 0 也是有效测量。
   const hasTransition = createMemo(() => height() != null && props.hasTransition !== false)
 
   onMount(() => {
     const observer = new ResizeObserver(() => {
-      // 切到隐藏的面板时保留上次高度。
-      if (!inner.getClientRects().length) return
-      setHeight(inner.offsetHeight)
+      if (!contentRef.getClientRects().length) return
+      setHeight(contentRef.offsetHeight)
     })
-    observer.observe(inner)
+    observer.observe(contentRef)
     onCleanup(() => observer.disconnect())
   })
 
@@ -36,7 +33,7 @@ export function AutoHeight(props: AutoHeightProps) {
       ].filter(Boolean).join(' ')}
       style={{ height: hasTransition() ? height() + 'px' : undefined }}
     >
-      <div ref={inner}>{props.children}</div>
+      <div ref={contentRef}>{props.children}</div>
     </div>
   )
 }
