@@ -19,8 +19,6 @@ _FunctionMap = Mapping[str, TypeAdapter[Any]]
 def _function_adapter(
     tool: Callable[..., Any], *, allow_async: bool = False
 ) -> TypeAdapter[Any]:
-    if not (inspect.isfunction(tool) or inspect.ismethod(tool)):
-        raise ValueError("Expected a tool specification, function or bound method.")
     if not allow_async and inspect.iscoroutinefunction(tool):
         raise ValueError(
             f"Coroutine function {tool.__name__} cannot be called synchronously."

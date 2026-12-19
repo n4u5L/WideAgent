@@ -24,8 +24,6 @@ def prepare_list_models(
 ) -> tuple[str, dict[str, str]]:
     if not params:
         return "models", {}
-    if "http_options" in params:
-        raise ValueError("Pass http_options as a method argument.")
     endpoint = params.get("endpoint", "models")
     if endpoint not in ("models", "codex"):
         raise ValueError("Expected endpoint 'models' or 'codex'.")
@@ -33,8 +31,6 @@ def prepare_list_models(
     query = {}
     version = params.get("client_version")
     if version is not None:
-        if not version.strip():
-            raise ValueError("client_version cannot be blank.")
         query["client_version"] = version
     catalog_format = params.get("format")
     if catalog_format is not None:

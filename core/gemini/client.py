@@ -219,8 +219,6 @@ class Client(_client.SyncClient[BaseApiClient]):
         and output settings. Pass candidate.content back intact to retain signatures.
         Set automatic_function_calling.disable to handle calls manually.
         """
-        if model is None or contents is None:
-            raise ValueError("model and contents are required.")
         if stream and should_return_http_response:
             raise ValueError("Raw HTTP responses are unavailable when streaming.")
         method = "streamGenerateContent" if stream else "generateContent"
@@ -490,8 +488,6 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         and output settings. Pass candidate.content back intact to retain signatures.
         Set automatic_function_calling.disable to handle calls manually.
         """
-        if model is None or contents is None:
-            raise ValueError("model and contents are required.")
         if stream and should_return_http_response:
             raise ValueError("Raw HTTP responses are unavailable when streaming.")
         method = "streamGenerateContent" if stream else "generateContent"

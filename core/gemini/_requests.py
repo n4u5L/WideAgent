@@ -34,8 +34,6 @@ def model_path(model: str) -> str:
 
 def list_params(params: types.ListModelsParams | None) -> types.ListModelsParams:
     settings: types.ListModelsParams = snake_keys(params) if params else {}
-    if "http_options" in settings:
-        raise ValueError("Pass http_options as a method argument.")
     if settings.get("query_base") is None:
         settings["query_base"] = True
     return settings
@@ -276,8 +274,15 @@ def prepare_create(
     response_json_schema: dict[str, Any] | None,
 ) -> dict[str, Any]:
     fields = snake_keys(params) if params else {}
-    if unknown := fields.keys() - types.GenerateContentParams.__annotations__.keys():
-        raise ValueError(f"Unexpected request params: {sorted(unknown)}")
+    if conflicts := fields.keys() & {
+        "contents",
+        "system_instruction",
+        "tools",
+        "tool_config",
+        "generation_config",
+        "http_options",
+    }:
+        raise ValueError(f"Pass {', '.join(sorted(conflicts))} as method arguments.")
     body = types._api_fields(fields)
     body["contents"] = contents_body(contents)
     if system_instruction is not None:
