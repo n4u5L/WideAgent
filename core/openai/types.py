@@ -17,11 +17,7 @@ HttpResponse = _common.HttpResponse
 HttpRetryOptions = _common.HttpRetryOptions
 
 
-class GetModelParams(TypedDict, total=False):
-    http_options: HttpOptionsInput | None
-
-
-class ListModelsParams(GetModelParams, total=False):
+class ListModelsParams(TypedDict, total=False):
     """Set endpoint="codex" for /backend-api/codex/models.
 
     client_version and format are query parameters. Either route can return
@@ -332,7 +328,6 @@ ResponseToolChoice = (
 
 
 class _RequestParams(TypedDict, total=False):
-    http_options: HttpOptionsInput | None
     # False limits the model to at most one function call per turn. The
     # application still decides how to execute any calls it receives.
     # https://developers.openai.com/api/docs/guides/function-calling#parallel-function-calling

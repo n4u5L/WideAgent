@@ -1,9 +1,10 @@
 """Public synchronous and asynchronous Gemini clients."""
 
 import json
-from collections.abc import AsyncGenerator, Generator, Iterator
+from collections.abc import AsyncGenerator, Generator
 from contextlib import aclosing, closing
 from enum import EnumMeta
+from functools import partial
 from typing import Any, Literal, TypeVar, overload
 
 import httpx2
@@ -15,7 +16,6 @@ from ._api_client import BaseApiClient
 from .pagers import AsyncPager, Pager
 
 _Contents = types.ContentListUnion
-_Params = types.GenerateContentParams | None
 _Response = types.GenerateContentResponse
 _ResponseT = TypeVar(
     "_ResponseT",
@@ -57,10 +57,11 @@ def _decode_response(
     client: _client._BaseClient[BaseApiClient],
     response: types.HttpResponse,
     result_type: type[_ResponseT],
-    params: types.GenerateContentParams | None = None,
+    schema: Any = None,
+    should_return_http_response: bool = False,
 ) -> _ResponseT:
     """Verify the final result, including structured output or the raw response."""
-    if params and params.get("should_return_http_response"):
+    if should_return_http_response:
         result = client._process_response_data(result_type, {"http_response": response})
     else:
         data = json.loads(response.body or "")
@@ -69,22 +70,24 @@ def _decode_response(
         elif result_type is types.ListModelsResponse and isinstance(data, dict):
             _model_page(data)
         result = client._process_response_data(result_type, data)
-        if not isinstance(result, types.Model):
+        if isinstance(
+            result,
+            (
+                types.GenerateContentResponse,
+                types.CountTokensResponse,
+                types.ListModelsResponse,
+            ),
+        ):
             result.http_response = types.HttpResponse(headers=response.headers)
         if isinstance(result, types.GenerateContentResponse):
-            result.parsed = _parse_structured_output(result, params)
+            result.parsed = _parse_structured_output(result, schema)
     client._api_client._verify_response(result)
     return result
 
 
 def _parse_structured_output(
-    response: types.GenerateContentResponse, params: types.GenerateContentParams | None
+    response: types.GenerateContentResponse, schema: Any
 ) -> Any:
-    if params is None:
-        return None
-    schema = params.get("response_schema")
-    if schema is None:
-        schema = params.get("response_json_schema")
     if schema is None:
         return None
 
@@ -106,74 +109,50 @@ def _parse_structured_output(
         return None
 
 
-class _ContentContinuation:
-    """Combine complete responses and prepare the next request, if needed."""
-
-    def __init__(self, params: types.GenerateContentParams | None) -> None:
-        self.params = params
-        self.result: types.GenerateContentResponse | None = None
-
-    def observe(self, response: types.GenerateContentResponse) -> bool:
-        resumed = self.result is not None
-        if self.result is None:
-            self.result = response
-        else:
-            self.result = _continuation.merge_responses(self.result, response)
-        if self.params and self.params.get("automatic_continuation") is False:
-            return False
-
-        token = _continuation.next_token(response)
-        if token:
-            self.params = {**(self.params or {}), "continuation_token": token}
-            return True
-
-        # A JSON value can span multiple continuation responses.
-        if resumed:
-            self.result.parsed = _parse_structured_output(self.result, self.params)
-        return False
-
-
 class Client(_client.SyncClient[BaseApiClient]):
     """Synchronous Gemini generation, model queries and token counting."""
 
     _api_client_type = BaseApiClient
 
     def get(
-        self, *, model: str, params: types.GetModelParams | None = None
+        self, *, model: str, http_options: types.HttpOptionsInput | None = None
     ) -> types.Model:
-        """Fetch metadata for a base or tuned model."""
-        path, options = _requests.prepare_get_model(model, params)
-        response = self._api_client.request("get", path, {}, options)
+        path = _requests.model_path(model)
+        response = self._api_client.request("get", path, {}, http_options)
         return _decode_response(self, response, types.Model)
 
     def _list(
-        self, *, params: types.ListModelsParams | None = None
+        self,
+        *,
+        params: types.ListModelsParams,
+        http_options: types.HttpOptionsInput | None,
     ) -> types.ListModelsResponse:
-        """Fetch a single page of models."""
-        params = params or {}
         path, query = _requests.prepare_list_models(params)
-        response = self._api_client.request(
-            "get", path, {}, params.get("http_options"), params=query
-        )
+        response = self._api_client.request("get", path, {}, http_options, params=query)
         return _decode_response(self, response, types.ListModelsResponse)
 
     def list(
-        self, *, params: types.ListModelsParams | None = None
+        self,
+        *,
+        params: types.ListModelsParams | None = None,
+        http_options: types.HttpOptionsInput | None = None,
     ) -> Pager[types.Model]:
-        """Fetch the first page and load subsequent pages during iteration."""
+        """Fetch the first page and reuse its HTTP options for subsequent pages."""
         params = _requests.list_params(params)
-        return Pager("models", self._list, self._list(params=params), params)
+        fetch = partial(self._list, http_options=http_options)
+        first = fetch(params=params)
+        return Pager("models", fetch, first, params)
 
     def count_tokens(
         self,
         *,
         model: str,
         contents: _Contents,
-        params: types.CountTokensParams | None = None,
+        http_options: types.HttpOptionsInput | None = None,
     ) -> types.CountTokensResponse:
-        """Count text and multimodal input tokens using the model's countTokens API."""
-        path, request, options = _requests.prepare_count_tokens(model, contents, params)
-        response = self._api_client.request("post", path, request, options)
+        path = f"{_requests.model_path(model)}:countTokens"
+        body: dict[str, object] = {"contents": _requests.contents_body(contents)}
+        response = self._api_client.request("post", path, body, http_options)
         return _decode_response(self, response, types.CountTokensResponse)
 
     @overload
@@ -182,7 +161,17 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        params: _Params = None,
+        system_instruction: types.ContentUnion | None = None,
+        tools: types.Tools | None = None,
+        tool_config: types.ToolConfigParam | None = None,
+        response_schema: Any = None,
+        response_json_schema: dict[str, Any] | None = None,
+        generation_config: types.GenerationConfig | None = None,
+        params: types.GenerateContentParams | None = None,
+        automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
+        automatic_continuation: bool = True,
+        should_return_http_response: bool = False,
+        http_options: types.HttpOptionsInput | None = None,
         stream: Literal[False] = False,
     ) -> _Response: ...
 
@@ -192,96 +181,149 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        params: _Params = None,
+        system_instruction: types.ContentUnion | None = None,
+        tools: types.Tools | None = None,
+        tool_config: types.ToolConfigParam | None = None,
+        response_schema: Any = None,
+        response_json_schema: dict[str, Any] | None = None,
+        generation_config: types.GenerationConfig | None = None,
+        params: types.GenerateContentParams | None = None,
+        automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
+        automatic_continuation: bool = True,
+        should_return_http_response: bool = False,
+        http_options: types.HttpOptionsInput | None = None,
         stream: Literal[True],
-    ) -> Iterator[_Response]: ...
+    ) -> Generator[_Response, None, None]: ...
 
     def create(
         self,
         *,
         model: str,
         contents: _Contents,
-        params: _Params = None,
+        system_instruction: types.ContentUnion | None = None,
+        tools: types.Tools | None = None,
+        tool_config: types.ToolConfigParam | None = None,
+        response_schema: Any = None,
+        response_json_schema: dict[str, Any] | None = None,
+        generation_config: types.GenerationConfig | None = None,
+        params: types.GenerateContentParams | None = None,
+        automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
+        automatic_continuation: bool = True,
+        should_return_http_response: bool = False,
+        http_options: types.HttpOptionsInput | None = None,
         stream: bool = False,
-    ) -> _Response | Iterator[_Response]:
-        """Generate a response or iterate over chunks with stream=True.
+    ) -> _Response | Generator[_Response, None, None]:
+        """Generate content with optional automatic continuation and Python tools.
 
-        Pass a previous candidate.content directly to keep message boundaries
-        and thought signatures. Continuations and Python tools run automatically.
-        Set automatic_function_calling.disable to handle tool calls manually.
+        Use params for top-level request fields and generation_config for sampling
+        and output settings. Pass candidate.content back intact to retain signatures.
+        Set automatic_function_calling.disable to handle calls manually.
         """
+        if model is None or contents is None:
+            raise ValueError("model and contents are required.")
+        if stream and should_return_http_response:
+            raise ValueError("Raw HTTP responses are unavailable when streaming.")
+        method = "streamGenerateContent" if stream else "generateContent"
+        path = f"{_requests.model_path(model)}:{method}"
+        normalized = _requests.normalize_tools(tools)
+        options = (
+            _requests.snake_keys(automatic_function_calling)
+            if automatic_function_calling
+            else None
+        )
+        automatic = _function_calling.prepare(normalized, options)
+        body = _requests.prepare_create(
+            contents,
+            params,
+            system_instruction=system_instruction,
+            tools=normalized if tools is not None else None,
+            tool_config=tool_config,
+            generation_config=generation_config,
+            response_schema=response_schema,
+            response_json_schema=response_json_schema,
+        )
+        schema = (
+            response_schema if response_schema is not None else response_json_schema
+        )
+        limit, functions = automatic or (1, {})
+        include_history = automatic is not None and not (
+            options and options.get("ignore_call_history")
+        )
         if stream:
-            return self._create_stream(model=model, contents=contents, params=params)
-        params = _requests.content_params(params)
-        automatic = _function_calling.prepare(params)
-        if automatic is None:
-            return self._generate_content_with_continuation(
-                model=model, contents=contents, params=params
+            return self._create_stream(
+                path,
+                body,
+                contents,
+                http_options,
+                schema,
+                automatic_continuation,
+                limit,
+                functions,
+                include_history,
             )
 
-        remaining, functions = automatic
         history: list[types.Content] = []
-        while True:
-            response = self._generate_content_with_continuation(
-                model=model, contents=history or contents, params=params
-            )
-            remaining -= 1
-            # Never run a tool if there is no model call left to submit its result.
-            if not remaining or not functions:
+        for remaining in reversed(range(limit)):
+            result: _Response | None = None
+            token = None
+            while True:
+                response = self._api_client.request(
+                    "post", path, _requests.resume(body, token), http_options
+                )
+                part = _decode_response(
+                    self, response, _Response, schema, should_return_http_response
+                )
+                result = (
+                    part
+                    if result is None
+                    else _continuation.merge_responses(result, part)
+                )
+                if token is not None:
+                    result.parsed = _parse_structured_output(result, schema)
+                token = (
+                    _continuation.next_token(part) if automatic_continuation else None
+                )
+                if not token:
+                    break
+            # Leave the final tool call for the caller when no round remains.
+            model_turn = result._first_content
+            if not remaining or not functions or model_turn is None:
                 break
-            model_turn = response._first_content
-            if model_turn is None:
-                break
-            replies = _function_calling.get_function_response_parts(response, functions)
+            replies = _function_calling.get_function_response_parts(result, functions)
             if not replies:
                 break
-
-            history, params = _requests.function_followup(
-                contents, history, [model_turn], replies, params
+            history = _requests.function_followup(
+                contents, history, [model_turn], replies
             )
+            body = _requests.followup_body(body, history)
 
-        options = params.get("automatic_function_calling") if params else None
-        if not options or not options.get("ignore_call_history"):
-            response.automatic_function_calling_history = history
-        return response
+        if include_history:
+            result.automatic_function_calling_history = history
+        return result
 
     def _create_stream(
         self,
-        *,
-        model: str,
+        path: str,
+        body: dict[str, Any],
         contents: _Contents,
-        params: _Params = None,
-    ) -> Iterator[types.GenerateContentResponse]:
-        """Stream model events across continuations and Python tool calls.
-
-        Registered functions run as their calls arrive. Their replies are sent
-        together at the end of the turn. Set automatic_function_calling.disable
-        to handle calls manually.
-        """
-        params = _requests.content_params(params)
-        automatic = _function_calling.prepare(params)
-        if automatic is None or not automatic[1]:
-            yield from self._generate_content_stream_with_continuation(
-                model=model, contents=contents, params=params
-            )
-            return
-
-        remaining, functions = automatic
-        options = params.get("automatic_function_calling") if params else None
-        include_history = not options or not options.get("ignore_call_history")
+        http_options: types.HttpOptionsInput | None,
+        schema: Any,
+        automatic_continuation: bool,
+        limit: int,
+        functions: _function_calling._FunctionMap,
+        include_history: bool,
+    ) -> Generator[_Response, None, None]:
         history: list[types.Content] = []
-        while remaining:
-            remaining -= 1
+        for remaining in reversed(range(limit)):
             model_output: list[types.Content] = []
             replies: list[types.Part] = []
-            stream = self._generate_content_stream_with_continuation(
-                model=model, contents=history or contents, params=params
+            stream = self._stream_turn(
+                path, body, http_options, schema, automatic_continuation
             )
             with closing(stream):
                 for chunk in stream:
-                    # On the last turn, leave calls for the caller to answer.
                     model_turn = chunk._first_content
-                    if remaining and model_turn is not None:
+                    if remaining and functions and model_turn is not None:
                         model_output.append(model_turn)
                         replies.extend(
                             _function_calling.get_function_response_parts(
@@ -293,85 +335,41 @@ class Client(_client.SyncClient[BaseApiClient]):
                             update={"automatic_function_calling_history": history}
                         )
                     yield chunk
-
             if not replies:
                 return
-            history, params = _requests.function_followup(
-                contents, history, model_output, replies, params
+            history = _requests.function_followup(
+                contents, history, model_output, replies
             )
+            body = _requests.followup_body(body, history)
 
-    def _generate_content(
+    def _stream_turn(
         self,
-        *,
-        model: str,
-        contents: _Contents,
-        params: _Params = None,
-    ) -> types.GenerateContentResponse:
-        """Send a single non-streaming generateContent request."""
-        path, request, options = _requests.prepare_create(
-            model, contents, params, stream=False
-        )
-        response = self._api_client.request("post", path, request, options)
-        return _decode_response(self, response, _Response, params)
-
-    def _generate_content_stream(
-        self,
-        *,
-        model: str,
-        contents: _Contents,
-        params: _Params = None,
+        path: str,
+        body: dict[str, Any],
+        http_options: types.HttpOptionsInput | None,
+        schema: Any,
+        automatic_continuation: bool,
     ) -> Generator[_Response, None, None]:
-        """Yield each event from a single streamGenerateContent request."""
-        path, request, options = _requests.prepare_create(
-            model, contents, params, stream=True
-        )
-        responses = self._api_client.request_streamed(
-            "post", path, request, options, params={"alt": "sse"}
-        )
-        # A caller-supplied replay client may return a plain iterator.
-        try:
-            for response in responses:
-                yield _decode_response(self, response, _Response, params)
-        finally:
-            if close := getattr(responses, "close", None):
-                close()
-
-    def _generate_content_with_continuation(
-        self,
-        *,
-        model: str,
-        contents: _Contents,
-        params: _Params = None,
-    ) -> types.GenerateContentResponse:
-        """Follow continuation tokens by default and return one combined response."""
-        state = _ContentContinuation(params)
+        state = _continuation.StreamContinuation(automatic_continuation)
         while True:
-            response = self._generate_content(
-                model=model, contents=contents, params=state.params
-            )
-            if not state.observe(response):
-                assert state.result is not None
-                return state.result
-
-    def _generate_content_stream_with_continuation(
-        self,
-        *,
-        model: str,
-        contents: _Contents,
-        params: _Params = None,
-    ) -> Generator[_Response, None, None]:
-        """Stream events across requests, resuming from the latest checkpoint."""
-        state = _continuation.StreamContinuation(params)
-        while True:
-            call_params = state.start_hop()
+            token = state.start_hop()
             error = None
             try:
-                stream = self._generate_content_stream(
-                    model=model, contents=contents, params=call_params
+                responses = self._api_client.request_streamed(
+                    "post",
+                    path,
+                    _requests.resume(body, token),
+                    http_options,
+                    params={"alt": "sse"},
                 )
-                with closing(stream):
-                    for chunk in stream:
-                        yield state.observe(chunk)
+                try:
+                    for response in responses:
+                        yield state.observe(
+                            _decode_response(self, response, _Response, schema)
+                        )
+                finally:
+                    if close := getattr(responses, "close", None):
+                        close()
             except httpx2.HTTPError as exc:
                 error = exc
             if not state.end_hop(error):
@@ -384,42 +382,48 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
     _api_client_type = BaseApiClient
 
     async def get(
-        self, *, model: str, params: types.GetModelParams | None = None
+        self, *, model: str, http_options: types.HttpOptionsInput | None = None
     ) -> types.Model:
-        """Fetch metadata for a base or tuned model."""
-        path, options = _requests.prepare_get_model(model, params)
-        response = await self._api_client.async_request("get", path, {}, options)
+        path = _requests.model_path(model)
+        response = await self._api_client.async_request("get", path, {}, http_options)
         return _decode_response(self, response, types.Model)
 
     async def _list(
-        self, *, params: types.ListModelsParams | None = None
+        self,
+        *,
+        params: types.ListModelsParams,
+        http_options: types.HttpOptionsInput | None,
     ) -> types.ListModelsResponse:
-        """Fetch a single page of models."""
-        params = params or {}
         path, query = _requests.prepare_list_models(params)
         response = await self._api_client.async_request(
-            "get", path, {}, params.get("http_options"), params=query
+            "get", path, {}, http_options, params=query
         )
         return _decode_response(self, response, types.ListModelsResponse)
 
     async def list(
-        self, *, params: types.ListModelsParams | None = None
+        self,
+        *,
+        params: types.ListModelsParams | None = None,
+        http_options: types.HttpOptionsInput | None = None,
     ) -> AsyncPager[types.Model]:
-        """Fetch the first page and load subsequent pages during async iteration."""
+        """Fetch the first page and reuse its HTTP options for subsequent pages."""
         params = _requests.list_params(params)
-        first = await self._list(params=params)
-        return AsyncPager("models", self._list, first, params)
+        fetch = partial(self._list, http_options=http_options)
+        first = await fetch(params=params)
+        return AsyncPager("models", fetch, first, params)
 
     async def count_tokens(
         self,
         *,
         model: str,
         contents: _Contents,
-        params: types.CountTokensParams | None = None,
+        http_options: types.HttpOptionsInput | None = None,
     ) -> types.CountTokensResponse:
-        """Count text and multimodal input tokens using the model's countTokens API."""
-        path, request, options = _requests.prepare_count_tokens(model, contents, params)
-        response = await self._api_client.async_request("post", path, request, options)
+        path = f"{_requests.model_path(model)}:countTokens"
+        body: dict[str, object] = {"contents": _requests.contents_body(contents)}
+        response = await self._api_client.async_request(
+            "post", path, body, http_options
+        )
         return _decode_response(self, response, types.CountTokensResponse)
 
     @overload
@@ -428,7 +432,17 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        params: _Params = None,
+        system_instruction: types.ContentUnion | None = None,
+        tools: types.Tools | None = None,
+        tool_config: types.ToolConfigParam | None = None,
+        response_schema: Any = None,
+        response_json_schema: dict[str, Any] | None = None,
+        generation_config: types.GenerationConfig | None = None,
+        params: types.GenerateContentParams | None = None,
+        automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
+        automatic_continuation: bool = True,
+        should_return_http_response: bool = False,
+        http_options: types.HttpOptionsInput | None = None,
         stream: Literal[False] = False,
     ) -> _Response: ...
 
@@ -438,7 +452,17 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        params: _Params = None,
+        system_instruction: types.ContentUnion | None = None,
+        tools: types.Tools | None = None,
+        tool_config: types.ToolConfigParam | None = None,
+        response_schema: Any = None,
+        response_json_schema: dict[str, Any] | None = None,
+        generation_config: types.GenerationConfig | None = None,
+        params: types.GenerateContentParams | None = None,
+        automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
+        automatic_continuation: bool = True,
+        should_return_http_response: bool = False,
+        http_options: types.HttpOptionsInput | None = None,
         stream: Literal[True],
     ) -> AsyncGenerator[_Response, None]: ...
 
@@ -447,164 +471,175 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         contents: _Contents,
-        params: _Params = None,
+        system_instruction: types.ContentUnion | None = None,
+        tools: types.Tools | None = None,
+        tool_config: types.ToolConfigParam | None = None,
+        response_schema: Any = None,
+        response_json_schema: dict[str, Any] | None = None,
+        generation_config: types.GenerationConfig | None = None,
+        params: types.GenerateContentParams | None = None,
+        automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
+        automatic_continuation: bool = True,
+        should_return_http_response: bool = False,
+        http_options: types.HttpOptionsInput | None = None,
         stream: bool = False,
     ) -> _Response | AsyncGenerator[_Response, None]:
-        """Await a response or an async iterator of chunks with stream=True.
+        """Generate content with optional automatic continuation and Python tools.
 
-        Pass a previous candidate.content directly to keep message boundaries
-        and thought signatures. Continuations and Python tools run automatically.
-        Set automatic_function_calling.disable to handle tool calls manually.
+        Use params for top-level request fields and generation_config for sampling
+        and output settings. Pass candidate.content back intact to retain signatures.
+        Set automatic_function_calling.disable to handle calls manually.
         """
-        params = _requests.content_params(params)
+        if model is None or contents is None:
+            raise ValueError("model and contents are required.")
+        if stream and should_return_http_response:
+            raise ValueError("Raw HTTP responses are unavailable when streaming.")
+        method = "streamGenerateContent" if stream else "generateContent"
+        path = f"{_requests.model_path(model)}:{method}"
+        normalized = _requests.normalize_tools(tools)
+        options = (
+            _requests.snake_keys(automatic_function_calling)
+            if automatic_function_calling
+            else None
+        )
+        automatic = _function_calling.prepare(normalized, options, allow_async=True)
+        body = _requests.prepare_create(
+            contents,
+            params,
+            system_instruction=system_instruction,
+            tools=normalized if tools is not None else None,
+            tool_config=tool_config,
+            generation_config=generation_config,
+            response_schema=response_schema,
+            response_json_schema=response_json_schema,
+        )
+        schema = (
+            response_schema if response_schema is not None else response_json_schema
+        )
+        limit, functions = automatic or (1, {})
+        include_history = automatic is not None and not (
+            options and options.get("ignore_call_history")
+        )
         if stream:
-            return self._create_stream(model=model, contents=contents, params=params)
-        automatic = _function_calling.prepare(params, allow_async=True)
-        if automatic is None:
-            return await self._generate_content_with_continuation(
-                model=model, contents=contents, params=params
+            return self._create_stream(
+                path,
+                body,
+                contents,
+                http_options,
+                schema,
+                automatic_continuation,
+                limit,
+                functions,
+                include_history,
             )
 
-        remaining, functions = automatic
         history: list[types.Content] = []
-        while True:
-            response = await self._generate_content_with_continuation(
-                model=model, contents=history or contents, params=params
-            )
-            remaining -= 1
-            if not remaining or not functions:
-                break
-            model_turn = response._first_content
-            if model_turn is None:
+        for remaining in reversed(range(limit)):
+            result: _Response | None = None
+            token = None
+            while True:
+                response = await self._api_client.async_request(
+                    "post", path, _requests.resume(body, token), http_options
+                )
+                part = _decode_response(
+                    self, response, _Response, schema, should_return_http_response
+                )
+                result = (
+                    part
+                    if result is None
+                    else _continuation.merge_responses(result, part)
+                )
+                if token is not None:
+                    result.parsed = _parse_structured_output(result, schema)
+                token = (
+                    _continuation.next_token(part) if automatic_continuation else None
+                )
+                if not token:
+                    break
+            # Leave the final tool call for the caller when no round remains.
+            model_turn = result._first_content
+            if not remaining or not functions or model_turn is None:
                 break
             replies = await _function_calling.get_function_response_parts_async(
-                response, functions
+                result, functions
             )
             if not replies:
                 break
-            history, params = _requests.function_followup(
-                contents, history, [model_turn], replies, params
+            history = _requests.function_followup(
+                contents, history, [model_turn], replies
             )
+            body = _requests.followup_body(body, history)
 
-        options = params.get("automatic_function_calling") if params else None
-        if not options or not options.get("ignore_call_history"):
-            response.automatic_function_calling_history = history
-        return response
+        if include_history:
+            result.automatic_function_calling_history = history
+        return result
 
-    def _create_stream(
+    async def _create_stream(
         self,
-        *,
-        model: str,
+        path: str,
+        body: dict[str, Any],
         contents: _Contents,
-        params: types.GenerateContentParams | None,
-    ) -> AsyncGenerator[types.GenerateContentResponse, None]:
-        automatic = _function_calling.prepare(params, allow_async=True)
-        if automatic is None or not automatic[1]:
-            return self._generate_content_stream_with_continuation(
-                model=model, contents=contents, params=params
+        http_options: types.HttpOptionsInput | None,
+        schema: Any,
+        automatic_continuation: bool,
+        limit: int,
+        functions: _function_calling._FunctionMap,
+        include_history: bool,
+    ) -> AsyncGenerator[_Response, None]:
+        history: list[types.Content] = []
+        for remaining in reversed(range(limit)):
+            model_output: list[types.Content] = []
+            replies: list[types.Part] = []
+            stream = self._stream_turn(
+                path, body, http_options, schema, automatic_continuation
             )
-
-        limit, functions = automatic
-        options = params.get("automatic_function_calling") if params else None
-        include_history = not options or not options.get("ignore_call_history")
-
-        async def events() -> AsyncGenerator[types.GenerateContentResponse, None]:
-            call_params = params
-            history: list[types.Content] = []
-            for remaining in reversed(range(limit)):
-                model_output: list[types.Content] = []
-                replies: list[types.Part] = []
-                stream = self._generate_content_stream_with_continuation(
-                    model=model, contents=history or contents, params=call_params
-                )
-                async with aclosing(stream):
-                    async for chunk in stream:
-                        model_turn = chunk._first_content
-                        if remaining and model_turn is not None:
-                            model_output.append(model_turn)
-                            parts = await _function_calling.get_function_response_parts_async(
+            async with aclosing(stream):
+                async for chunk in stream:
+                    model_turn = chunk._first_content
+                    if remaining and functions and model_turn is not None:
+                        model_output.append(model_turn)
+                        replies.extend(
+                            await _function_calling.get_function_response_parts_async(
                                 chunk, functions
                             )
-                            replies.extend(parts)
-                        if include_history and history:
-                            chunk = chunk.model_copy(
-                                update={"automatic_function_calling_history": history}
-                            )
-                        yield chunk
-
-                if not replies:
-                    return
-                history, call_params = _requests.function_followup(
-                    contents, history, model_output, replies, call_params
-                )
-
-        return events()
-
-    async def _generate_content(
-        self,
-        *,
-        model: str,
-        contents: _Contents,
-        params: _Params = None,
-    ) -> types.GenerateContentResponse:
-        path, request, options = _requests.prepare_create(
-            model, contents, params, stream=False
-        )
-        response = await self._api_client.async_request("post", path, request, options)
-        return _decode_response(self, response, _Response, params)
-
-    async def _generate_content_stream(
-        self,
-        *,
-        model: str,
-        contents: _Contents,
-        params: _Params = None,
-    ) -> AsyncGenerator[types.GenerateContentResponse, None]:
-        path, request, options = _requests.prepare_create(
-            model, contents, params, stream=True
-        )
-        responses = await self._api_client.async_request_streamed(
-            "post", path, request, options, params={"alt": "sse"}
-        )
-
-        async with aclosing(responses):
-            async for response in responses:
-                yield _decode_response(self, response, _Response, params)
-
-    async def _generate_content_with_continuation(
-        self,
-        *,
-        model: str,
-        contents: _Contents,
-        params: _Params = None,
-    ) -> types.GenerateContentResponse:
-        state = _ContentContinuation(params)
-        while True:
-            response = await self._generate_content(
-                model=model, contents=contents, params=state.params
+                        )
+                    if include_history and history:
+                        chunk = chunk.model_copy(
+                            update={"automatic_function_calling_history": history}
+                        )
+                    yield chunk
+            if not replies:
+                return
+            history = _requests.function_followup(
+                contents, history, model_output, replies
             )
-            if not state.observe(response):
-                assert state.result is not None
-                return state.result
+            body = _requests.followup_body(body, history)
 
-    async def _generate_content_stream_with_continuation(
+    async def _stream_turn(
         self,
-        *,
-        model: str,
-        contents: _Contents,
-        params: _Params = None,
-    ) -> AsyncGenerator[types.GenerateContentResponse, None]:
-        state = _continuation.StreamContinuation(params)
+        path: str,
+        body: dict[str, Any],
+        http_options: types.HttpOptionsInput | None,
+        schema: Any,
+        automatic_continuation: bool,
+    ) -> AsyncGenerator[_Response, None]:
+        state = _continuation.StreamContinuation(automatic_continuation)
         while True:
-            call_params = state.start_hop()
+            token = state.start_hop()
             error = None
             try:
-                stream = self._generate_content_stream(
-                    model=model, contents=contents, params=call_params
+                responses = await self._api_client.async_request_streamed(
+                    "post",
+                    path,
+                    _requests.resume(body, token),
+                    http_options,
+                    params={"alt": "sse"},
                 )
-                async with aclosing(stream):
-                    async for chunk in stream:
-                        yield state.observe(chunk)
+                async with aclosing(responses):
+                    async for response in responses:
+                        yield state.observe(
+                            _decode_response(self, response, _Response, schema)
+                        )
             except httpx2.HTTPError as exc:
                 error = exc
             if not state.end_hop(error):

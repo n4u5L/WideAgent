@@ -30,10 +30,12 @@ def _function_adapter(
 
 
 def prepare(
-    params: types.GenerateContentParams | None, *, allow_async: bool = False
+    tools: types.Tools,
+    options: types.AutomaticFunctionCallingConfig | None,
+    *,
+    allow_async: bool = False,
 ) -> tuple[int, dict[str, TypeAdapter[Any]]] | None:
     """Return the turn limit and registered functions, or None for manual use."""
-    options = params.get("automatic_function_calling") if params else None
     limit = options.get("maximum_remote_calls") if options else None
     if limit is None:
         limit = types.DEFAULT_MAX_REMOTE_CALLS
@@ -43,7 +45,6 @@ def prepare(
     if options and options.get("disable"):
         return None
 
-    tools = (params.get("tools") if params else None) or []
     manual = [
         i
         for i, tool in enumerate(tools)
@@ -59,9 +60,8 @@ def prepare(
 
     functions: dict[str, TypeAdapter[Any]] = {}
     for tool in tools:
-        if isinstance(tool, dict):
-            continue
-        functions[tool.__name__] = _function_adapter(tool, allow_async=allow_async)
+        if inspect.isfunction(tool) or inspect.ismethod(tool):
+            functions[tool.__name__] = _function_adapter(tool, allow_async=allow_async)
     return limit, functions
 
 

@@ -342,24 +342,23 @@ class ImageConfigParam(TypedDict, total=False):
     task: str | None
 
 
+Tools = list[ToolParam | Callable[..., Any]]
+
+
 class GenerateContentParams(TypedDict, total=False):
-    """Generation settings, request-level fields and local client options."""
+    """Additional top-level fields for generateContent."""
 
-    http_options: HttpOptionsInput | None
-    should_return_http_response: bool | None
-    automatic_function_calling: AutomaticFunctionCallingConfig | None
-    automatic_continuation: bool | None
-
-    system_instruction: ContentUnion | None
     safety_settings: list[SafetySettingParam] | None
-    tools: list[ToolParam | Callable[..., Any]] | None
-    tool_config: ToolConfigParam | None
     labels: dict[str, str] | None
     cached_content: str | None
     service_tier: str | None
     continuation_token: bytes | str | None
     store: bool | None
     cache_control: dict[str, Any] | None
+
+
+class GenerationConfig(TypedDict, total=False):
+    """Sampling and output options sent in generationConfig."""
 
     temperature: float | None
     top_p: float | None
@@ -373,8 +372,6 @@ class GenerateContentParams(TypedDict, total=False):
     frequency_penalty: float | None
     seed: int | None
     response_mime_type: str | None
-    response_schema: Any
-    response_json_schema: dict[str, Any] | None
     response_modalities: list[str] | None
     media_resolution: str | None
     speech_config: str | dict[str, Any] | None
@@ -382,10 +379,6 @@ class GenerateContentParams(TypedDict, total=False):
     image_config: ImageConfigParam | None
     enable_enhanced_civic_answers: bool | None
     audio_transcription_config: dict[str, Any] | None
-
-
-class GetModelParams(TypedDict, total=False):
-    http_options: HttpOptionsInput | None
 
 
 class TunedModelInfo(_BaseModel):
@@ -417,7 +410,6 @@ class Model(_BaseModel):
 class ListModelsParams(TypedDict, total=False):
     """Select base models by default, or tuned models with query_base=False."""
 
-    http_options: HttpOptionsInput | None
     page_size: int | None
     page_token: str | None
     filter: str | None
@@ -428,15 +420,6 @@ class ListModelsResponse(_BaseModel):
     http_response: HttpResponse | None = None
     next_page_token: str | None = None
     models: list[Model] = Field(default_factory=list)
-
-
-class CountTokensParams(TypedDict, total=False):
-    """Token counting options. The Gemini Developer API supports HTTP overrides only."""
-
-    http_options: HttpOptionsInput | None
-    system_instruction: ContentUnion | None
-    tools: list[ToolParam] | None
-    generation_config: dict[str, Any] | None
 
 
 class CountTokensResponse(_BaseModel):

@@ -2,7 +2,7 @@
 
 import inspect
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Any, cast
 from urllib.parse import quote
 
@@ -12,21 +12,20 @@ from . import types
 from ._api_client import CODEX_MODELS_PATH
 
 
-def prepare_get_model(
-    model: str, params: types.GetModelParams | None
-) -> tuple[str, types.HttpOptionsInput | None]:
+def prepare_get_model(model: str) -> str:
     if not isinstance(model, str) or not model.strip() or model in (".", ".."):
         raise ValueError("A valid model ID is required.")
     # httpx2 accepts a whole path. Escape this ID as one segment, even for "org/id".
-    path = f"models/{quote(model, safe=':')}"
-    return path, params.get("http_options") if params else None
+    return f"models/{quote(model, safe=':')}"
 
 
 def prepare_list_models(
     params: types.ListModelsParams | None,
-) -> tuple[str, dict[str, str], types.HttpOptionsInput | None]:
+) -> tuple[str, dict[str, str]]:
     if not params:
-        return "models", {}, None
+        return "models", {}
+    if "http_options" in params:
+        raise ValueError("Pass http_options as a method argument.")
     endpoint = params.get("endpoint", "models")
     if endpoint not in ("models", "codex"):
         raise ValueError("Expected endpoint 'models' or 'codex'.")
@@ -40,10 +39,11 @@ def prepare_list_models(
     catalog_format = params.get("format")
     if catalog_format is not None:
         query["format"] = catalog_format
-    return path, query, params.get("http_options")
+    return path, query
 
 
-_PostData = tuple[dict[str, object], types.HttpOptionsInput | None]
+_POST_ARGS = {"model", "input", "messages", "stream", "http_options"}
+_RESPONSE_ARGS = _POST_ARGS | {"tools", "tool_choice", "text"}
 _HISTORY = TypeAdapter(list[Any])
 
 
@@ -170,21 +170,21 @@ def _text_format(model: type[BaseModel]) -> types.ResponseTextFormatParam:
     }
 
 
-def _prepare_post(
-    body: dict[str, object],
-    params: types._RequestParams | None,
-    *,
-    stream: bool = False,
-) -> _PostData:
-    if stream:
-        body["stream"] = True
-    if not params:
-        return body, None
-    # Method arguments control the input and how the response is consumed.
-    if params.keys() & {"model", "input", "messages", "stream"}:
-        raise ValueError("Pass model, input, messages and stream as method arguments.")
-    body.update((k, v) for k, v in params.items() if k != "http_options")
-    return body, params.get("http_options")
+def _tool_choice(tool_choice: types.ResponseToolChoice) -> str | Mapping[str, object]:
+    if callable(tool_choice):
+        return _tool(tool_choice, reference=True)
+    if isinstance(tool_choice, dict) and tool_choice.get("type") == "allowed_tools":
+        # Restrict selection through tool_choice while keeping the complete
+        # tools list stable across requests for prompt caching.
+        # https://developers.openai.com/api/docs/guides/function-calling#tool-choice
+        allowed = tool_choice.get("tools")
+        if not isinstance(allowed, Iterable):
+            raise ValueError("An allowed_tools choice requires a tools list.")
+        return {
+            **tool_choice,
+            "tools": _tool_list(allowed, references=True),
+        }
+    return tool_choice
 
 
 def prepare_response(
@@ -196,36 +196,24 @@ def prepare_response(
     tool_choice: types.ResponseToolChoice | None = None,
     text: types.ResponseTextParam | None = None,
     stream: bool = False,
-) -> _PostData:
+) -> dict[str, object]:
     """Use identical input, tool and format representations for counting and creation."""
-    if params and params.keys() & {"tools", "tool_choice", "text"}:
-        raise ValueError("Pass tools, tool_choice and text as method arguments.")
-
-    body: dict[str, object] = {"model": model}
+    if params and (conflicts := params.keys() & _RESPONSE_ARGS):
+        raise ValueError(f"Pass {', '.join(sorted(conflicts))} as method arguments.")
+    body: dict[str, object] = {"model": model, **(params or {})}
     if input is not None:
         body["input"] = _response_input(input)
     if tools is not None:
         body["tools"] = _tool_list(tools, references=False)
-    if callable(tool_choice):
-        body["tool_choice"] = _tool(tool_choice, reference=True)
-    elif isinstance(tool_choice, dict) and tool_choice.get("type") == "allowed_tools":
-        # Restrict selection through tool_choice while keeping the complete
-        # tools list stable across requests for prompt caching.
-        # https://developers.openai.com/api/docs/guides/function-calling#tool-choice
-        allowed = tool_choice.get("tools")
-        if not isinstance(allowed, Iterable):
-            raise ValueError("An allowed_tools choice requires a tools list.")
-        body["tool_choice"] = {
-            **tool_choice,
-            "tools": _tool_list(allowed, references=True),
-        }
-    elif tool_choice is not None:
-        body["tool_choice"] = tool_choice
+    if tool_choice is not None:
+        body["tool_choice"] = _tool_choice(tool_choice)
     if text is not None:
         if isinstance(fmt := text.get("format"), type):
             text = {**text, "format": _text_format(fmt)}
         body["text"] = text
-    return _prepare_post(body, params, stream=stream)
+    if stream:
+        body["stream"] = True
+    return body
 
 
 def prepare_create_chat_completion(
@@ -234,9 +222,14 @@ def prepare_create_chat_completion(
     params: types.ChatCompletionCreateParams | None,
     *,
     stream: bool,
-) -> _PostData:
+) -> dict[str, object]:
+    if params and (conflicts := params.keys() & _POST_ARGS):
+        raise ValueError(f"Pass {', '.join(sorted(conflicts))} as method arguments.")
     body: dict[str, object] = {
         "model": model,
+        **(params or {}),
         "messages": _history(messages, types.ChatCompletionMessage),
     }
-    return _prepare_post(body, params, stream=stream)
+    if stream:
+        body["stream"] = True
+    return body

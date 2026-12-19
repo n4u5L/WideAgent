@@ -298,14 +298,14 @@ class HttpClient:
         self,
         http_method: str,
         path: str,
-        request_dict: _Body,
+        body: _Body,
         http_options: HttpOptionsInput | None = None,
         *,
         params: _Params = None,
     ) -> HttpResponse:
         """Send a synchronous request and return the response headers and text."""
         build, retry = self._prepare_request(
-            http_method, path, request_dict, http_options, params
+            http_method, path, body, http_options, params
         )
         response = self._request(build, retry)
         return HttpResponse(headers=dict(response.headers), body=response.text)
@@ -314,13 +314,13 @@ class HttpClient:
         self,
         http_method: str,
         path: str,
-        request_dict: _Body,
+        body: _Body,
         http_options: HttpOptionsInput | None = None,
         *,
         params: _Params = None,
     ) -> HttpResponse:
         build, retry = self._prepare_request(
-            http_method, path, request_dict, http_options, params
+            http_method, path, body, http_options, params
         )
         response = await self._async_request(build, retry)
         return HttpResponse(headers=dict(response.headers), body=response.text)
@@ -329,14 +329,14 @@ class HttpClient:
         self,
         http_method: str,
         path: str,
-        request_dict: _Body,
+        body: _Body,
         http_options: HttpOptionsInput | None = None,
         *,
         params: _Params = None,
     ) -> Generator[HttpResponse, None, None]:
         """Retry only the initial request and release the stream on early exit."""
         build, retry = self._prepare_request(
-            http_method, path, request_dict, http_options, params
+            http_method, path, body, http_options, params
         )
         with closing(self._request(build, retry, stream=True)) as response:
             yield from EventStream(response, self._stream_error_prefix)
@@ -345,13 +345,13 @@ class HttpClient:
         self,
         http_method: str,
         path: str,
-        request_dict: _Body,
+        body: _Body,
         http_options: HttpOptionsInput | None = None,
         *,
         params: _Params = None,
     ) -> AsyncGenerator[HttpResponse, None]:
         build, retry = self._prepare_request(
-            http_method, path, request_dict, http_options, params
+            http_method, path, body, http_options, params
         )
 
         async def events() -> AsyncGenerator[HttpResponse, None]:

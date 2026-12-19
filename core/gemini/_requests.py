@@ -15,7 +15,7 @@ from . import types
 _ParamsT = TypeVar("_ParamsT", bound=Mapping[str, Any])
 
 
-def _model_path(model: str) -> str:
+def model_path(model: str) -> str:
     if not model:
         raise ValueError("model is required.")
     if (
@@ -32,15 +32,10 @@ def _model_path(model: str) -> str:
     return model if model.startswith(("models/", "tunedModels/")) else f"models/{model}"
 
 
-def prepare_get_model(
-    model: str, params: types.GetModelParams | None
-) -> tuple[str, types.HttpOptionsInput | None]:
-    options = _snake_keys(params).get("http_options") if params else None
-    return _model_path(model), options
-
-
 def list_params(params: types.ListModelsParams | None) -> types.ListModelsParams:
-    settings: types.ListModelsParams = _snake_keys(params) if params else {}
+    settings: types.ListModelsParams = snake_keys(params) if params else {}
+    if "http_options" in settings:
+        raise ValueError("Pass http_options as a method argument.")
     if settings.get("query_base") is None:
         settings["query_base"] = True
     return settings
@@ -62,7 +57,7 @@ def prepare_list_models(
     return path, query
 
 
-def _snake_keys(params: _ParamsT) -> _ParamsT:
+def snake_keys(params: _ParamsT) -> _ParamsT:
     """Accept camelCase aliases without changing nested application data."""
     return cast(_ParamsT, {to_snake(k): v for k, v in params.items()})
 
@@ -71,7 +66,7 @@ def _normalize_tool(
     tool: types.ToolParam | Callable[..., Any],
 ) -> types.ToolParam | Callable[..., Any]:
     if isinstance(tool, dict):
-        return _snake_keys(tool)
+        return snake_keys(tool)
     # MCP is optional. Its objects can only be present if it is already loaded.
     if "mcp" in sys.modules:
         session = getattr(sys.modules["mcp"], "ClientSession", ())
@@ -89,19 +84,8 @@ def _normalize_tool(
     return tool
 
 
-def content_params(
-    params: types.GenerateContentParams | None,
-) -> types.GenerateContentParams | None:
-    if not params:
-        return None
-    settings = _snake_keys(params)
-    automatic = settings.get("automatic_function_calling")
-    if automatic is not None:
-        settings["automatic_function_calling"] = _snake_keys(automatic)
-    tools = settings.get("tools")
-    if tools is not None:
-        settings["tools"] = [_normalize_tool(tool) for tool in tools]
-    return settings
+def normalize_tools(tools: types.Tools | None) -> types.Tools:
+    return [_normalize_tool(tool) for tool in tools or ()]
 
 
 def _part(value: types.PartUnion) -> types.Part | types.PartParam:
@@ -180,7 +164,7 @@ def _messages(
     return result
 
 
-def _contents(value: types.ContentListUnion) -> list[dict[str, Any]]:
+def contents_body(value: types.ContentListUnion) -> list[dict[str, Any]]:
     return types._api_fields(_messages(value))
 
 
@@ -189,8 +173,7 @@ def function_followup(
     history: list[types.Content],
     model_output: list[types.Content],
     replies: list[types.Part],
-    params: types.GenerateContentParams | None,
-) -> tuple[list[types.Content], types.GenerateContentParams | None]:
+) -> list[types.Content]:
     """Start a new model turn with all calls followed by a single user reply."""
     if not history:
         history = [
@@ -202,9 +185,7 @@ def function_followup(
             for item in _messages(contents)
         ]
     user_turn = types.Content(role="user", parts=replies)
-    if params and params.get("continuation_token") is not None:
-        params = {**params, "continuation_token": None}
-    return [*history, *model_output, user_turn], params
+    return [*history, *model_output, user_turn]
 
 
 def _response_schema(value: Any) -> dict[str, Any]:
@@ -283,92 +264,55 @@ def _tools(tools: list[types.ToolParam | Callable[..., Any]]) -> list[dict[str, 
     return result
 
 
-def _generation_config(
-    params: types.GenerateContentParams, request: dict[str, Any]
+def prepare_create(
+    contents: types.ContentListUnion,
+    params: types.GenerateContentParams | None,
+    *,
+    system_instruction: types.ContentUnion | None,
+    tools: types.Tools | None,
+    tool_config: types.ToolConfigParam | None,
+    generation_config: types.GenerationConfig | None,
+    response_schema: Any,
+    response_json_schema: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    handled_separately = {
-        "http_options",
-        "should_return_http_response",
-        "automatic_function_calling",
-        "automatic_continuation",
-        "system_instruction",
-        "tools",
-        "response_schema",
-    }
-    generation = types._api_fields(
-        {k: v for k, v in params.items() if k not in handled_separately}
-    )
-    instruction = params.get("system_instruction")
-    if instruction is not None:
-        # An instruction containing several parts is one explicit message.
-        request["systemInstruction"] = _contents([instruction])[0]
-    tools = params.get("tools")
+    fields = snake_keys(params) if params else {}
+    if unknown := fields.keys() - types.GenerateContentParams.__annotations__.keys():
+        raise ValueError(f"Unexpected request params: {sorted(unknown)}")
+    body = types._api_fields(fields)
+    body["contents"] = contents_body(contents)
+    if system_instruction is not None:
+        body["systemInstruction"] = contents_body([system_instruction])[0]
     if tools is not None:
-        request["tools"] = _tools(tools)
-    schema = params.get("response_schema")
-    if schema is not None:
-        generation["responseSchema"] = _response_schema(schema)
-    voice = params.get("speech_config")
+        body["tools"] = _tools(tools)
+    if tool_config is not None:
+        body["toolConfig"] = types._api_fields(tool_config)
+    cached = body.get("cachedContent")
+    if cached is not None and "/" not in cached:
+        body["cachedContent"] = f"cachedContents/{cached}"
+
+    generation = types._api_fields(generation_config or {})
+    if response_schema is not None:
+        generation["responseSchema"] = _response_schema(response_schema)
+    if response_json_schema is not None:
+        generation["responseJsonSchema"] = response_json_schema
+    voice = generation.get("speechConfig")
     if isinstance(voice, str):
         generation["speechConfig"] = {
             "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}
         }
-
-    for key in (
-        "safetySettings",
-        "toolConfig",
-        "labels",
-        "cachedContent",
-        "serviceTier",
-        "continuationToken",
-        "store",
-        "cacheControl",
-    ):
-        if key in generation:
-            request[key] = generation.pop(key)
-    cached = params.get("cached_content")
-    if cached is not None and "/" not in cached:
-        request["cachedContent"] = f"cachedContents/{cached}"
-
-    return generation
+    if generation:
+        body["generationConfig"] = generation
+    return body
 
 
-def prepare_count_tokens(
-    model: str,
-    contents: types.ContentListUnion,
-    params: types.CountTokensParams | None,
-) -> tuple[str, dict[str, object], types.HttpOptionsInput | None]:
-    path = f"{_model_path(model)}:countTokens"
-    options = None
-    if params:
-        params = _snake_keys(params)
-        for field in ("system_instruction", "tools", "generation_config"):
-            if params.get(field) is not None:
-                raise ValueError(
-                    f"{field} parameter is only supported in Gemini Enterprise "
-                    "Agent Platform mode."
-                )
-        options = params.get("http_options")
-    return path, {"contents": _contents(contents)}, options
+def resume(body: dict[str, Any], token: bytes | None) -> dict[str, Any]:
+    if token is None:
+        return body
+    return {**body, "continuationToken": types._api_fields(token)}
 
 
-def prepare_create(
-    model: str,
-    contents: types.ContentListUnion,
-    params: types.GenerateContentParams | None,
-    *,
-    stream: bool,
-) -> tuple[str, dict[str, Any], types.HttpOptionsInput | None]:
-    if model is None or contents is None:
-        raise ValueError("model and contents are required.")
-    if stream and params and params.get("should_return_http_response"):
-        raise ValueError(
-            "Accessing the raw HTTP response is not supported in streaming methods."
-        )
-
-    method = "streamGenerateContent" if stream else "generateContent"
-    path = f"{_model_path(model)}:{method}"
-    request: dict[str, Any] = {"contents": _contents(contents)}
-    if params is not None:
-        request["generationConfig"] = _generation_config(params, request)
-    return path, request, params.get("http_options") if params else None
+def followup_body(body: dict[str, Any], history: list[types.Content]) -> dict[str, Any]:
+    """A tool reply starts a new turn, independent of the last checkpoint."""
+    updated = {**body, "contents": contents_body(history)}
+    updated.pop("continuationToken", None)
+    return updated

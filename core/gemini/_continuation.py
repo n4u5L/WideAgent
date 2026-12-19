@@ -111,8 +111,11 @@ def _merge_model(previous: _Model, current: _Model) -> _Model:
             if name in ("finish_reason", "finish_message", "continuation_token"):
                 continue
             if name == "grounding_metadata" and new is not None:
-                new = _shift_grounding(previous, new)
-                updates[name] = new
+                shifted = _shift_grounding(previous, new)
+                updates[name] = (
+                    _merge_model(old, shifted) if old is not None else shifted
+                )
+                continue
         if old is None:
             continue
         if name == "candidates":
@@ -162,21 +165,16 @@ class _StreamHop:
 class StreamContinuation:
     """Track checkpoints and usage without buffering streamed content."""
 
-    def __init__(self, params: types.GenerateContentParams | None) -> None:
-        self._params = params
-        self._enabled = (
-            params is None or params.get("automatic_continuation") is not False
-        )
+    def __init__(self, enabled: bool) -> None:
+        self._enabled = enabled
         self._resume_token: bytes | None = None
         self._previous_usage: types.GenerateContentResponseUsageMetadata | None = None
         self._reconnects = 0
         self._last_error: Exception | None = None
 
-    def start_hop(self) -> types.GenerateContentParams | None:
+    def start_hop(self) -> bytes | None:
         self._hop = _StreamHop()
-        if self._resume_token is None:
-            return self._params
-        return {**(self._params or {}), "continuation_token": self._resume_token}
+        return self._resume_token
 
     def observe(
         self, chunk: types.GenerateContentResponse
