@@ -20,10 +20,8 @@ def prepare_get_model(model: str) -> str:
 
 
 def prepare_list_models(
-    params: types.ListModelsParams | None,
+    params: types.ListModelsParams,
 ) -> tuple[str, dict[str, str]]:
-    if not params:
-        return "models", {}
     if unknown := params.keys() - types.ListModelsParams.__annotations__.keys():
         raise TypeError(f"Unexpected list parameters: {', '.join(sorted(unknown))}")
     endpoint = params.get("endpoint", "models")
@@ -40,18 +38,7 @@ def prepare_list_models(
     return path, query
 
 
-_POST_ARGS = {
-    "model",
-    "input",
-    "messages",
-    "stream",
-    "http_options",
-    "params",
-    "extra_body",
-    "extra_query",
-    "extra_headers",
-}
-_RESPONSE_ARGS = _POST_ARGS | {"tools", "tool_choice", "text"}
+_POST_ARGS = {"params", "extra_body", "extra_query", "extra_headers"}
 _HISTORY = TypeAdapter(list[Any])
 
 
@@ -198,7 +185,7 @@ def _tool_choice(tool_choice: types.ResponseToolChoice) -> str | Mapping[str, ob
 def prepare_response(
     model: str,
     input: types.ResponseInput | None,
-    params: types._ResponseContextParams | None,
+    params: types._ResponseContextParams,
     *,
     tools: types.ResponseTools | None = None,
     tool_choice: types.ResponseToolChoice | None = None,
@@ -206,9 +193,9 @@ def prepare_response(
     stream: bool = False,
 ) -> dict[str, object]:
     """Use identical input, tool and format representations for counting and creation."""
-    if params and (conflicts := params.keys() & _RESPONSE_ARGS):
+    if conflicts := params.keys() & (_POST_ARGS | {"messages", "stream"}):
         raise TypeError(f"Unexpected body parameters: {', '.join(sorted(conflicts))}")
-    body: dict[str, object] = {"model": model, **(params or {})}
+    body: dict[str, object] = {"model": model, **params}
     if input is not None:
         body["input"] = _response_input(input)
     if tools is not None:
@@ -227,15 +214,15 @@ def prepare_response(
 def prepare_create_chat_completion(
     model: str,
     messages: types.ChatMessages,
-    params: types.ChatCompletionCreateParams | None,
+    params: types.ChatCompletionCreateParams,
     *,
     stream: bool,
 ) -> dict[str, object]:
-    if params and (conflicts := params.keys() & _POST_ARGS):
+    if conflicts := params.keys() & (_POST_ARGS | {"input"}):
         raise TypeError(f"Unexpected body parameters: {', '.join(sorted(conflicts))}")
     body: dict[str, object] = {
         "model": model,
-        **(params or {}),
+        **params,
         "messages": _history(messages, types.ChatCompletionMessage),
     }
     if stream:

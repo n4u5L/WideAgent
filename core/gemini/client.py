@@ -26,6 +26,26 @@ _ResponseT = TypeVar(
 )
 
 
+def _prepare_tools(
+    tools: types.Tools | None,
+    automatic_function_calling: types.AutomaticFunctionCallingConfig | None,
+    *,
+    allow_async: bool,
+) -> tuple[types.Tools | None, int, _function_calling._FunctionMap, bool]:
+    normalized = _requests.normalize_tools(tools)
+    options = (
+        _requests.snake_keys(automatic_function_calling)
+        if automatic_function_calling
+        else None
+    )
+    automatic = _function_calling.prepare(normalized, options, allow_async=allow_async)
+    limit, functions = automatic or (1, {})
+    include_history = automatic is not None and not (
+        options and options.get("ignore_call_history")
+    )
+    return normalized if tools is not None else None, limit, functions, include_history
+
+
 def _tool_http_options(
     http_options: types.HttpOptionsInput | None, tools: object
 ) -> types.HttpOptions | None:
@@ -99,6 +119,25 @@ def _decode_response(
             result.parsed = _parse_structured_output(result, schema)
     client._api_client._verify_response(result)
     return result
+
+
+def _decode_generation(
+    client: _client._BaseClient[BaseApiClient],
+    response: types.HttpResponse,
+    previous: _Response | None,
+    schema: Any,
+    raw: bool,
+    automatic_continuation: bool,
+) -> tuple[_Response, bytes | None]:
+    """Read the checkpoint from this response and parse the combined answer once."""
+    part = _decode_response(client, response, _Response, schema, raw)
+    token = _continuation.next_token(part) if automatic_continuation else None
+    if previous is None:
+        return part, token
+    result = _continuation.merge_responses(previous, part)
+    if not token:
+        result.parsed = _parse_structured_output(result, schema)
+    return result, token
 
 
 def _parse_structured_output(
@@ -239,18 +278,14 @@ class Client(_client.SyncClient[BaseApiClient]):
             raise ValueError("Raw HTTP responses are unavailable when streaming.")
         method = "streamGenerateContent" if stream else "generateContent"
         path = f"{_requests.model_path(model)}:{method}"
-        normalized = _requests.normalize_tools(tools)
-        options = (
-            _requests.snake_keys(automatic_function_calling)
-            if automatic_function_calling
-            else None
+        tools, limit, functions, include_history = _prepare_tools(
+            tools, automatic_function_calling, allow_async=False
         )
-        automatic = _function_calling.prepare(normalized, options)
         body = _requests.prepare_create(
             contents,
             params,
             system_instruction=system_instruction,
-            tools=normalized if tools is not None else None,
+            tools=tools,
             tool_config=tool_config,
             generation_config=generation_config,
             response_schema=response_schema,
@@ -259,12 +294,8 @@ class Client(_client.SyncClient[BaseApiClient]):
         schema = (
             response_schema if response_schema is not None else response_json_schema
         )
-        limit, functions = automatic or (1, {})
         if functions and limit > 1 and not should_return_http_response:
             http_options = _tool_http_options(http_options, body["tools"])
-        include_history = automatic is not None and not (
-            options and options.get("ignore_call_history")
-        )
         if stream:
             return self._create_stream(
                 path,
@@ -286,18 +317,13 @@ class Client(_client.SyncClient[BaseApiClient]):
                 response = self._api_client.request(
                     "post", path, _requests.resume(body, token), http_options
                 )
-                part = _decode_response(
-                    self, response, _Response, schema, should_return_http_response
-                )
-                result = (
-                    part
-                    if result is None
-                    else _continuation.merge_responses(result, part)
-                )
-                if token is not None:
-                    result.parsed = _parse_structured_output(result, schema)
-                token = (
-                    _continuation.next_token(part) if automatic_continuation else None
+                result, token = _decode_generation(
+                    self,
+                    response,
+                    result,
+                    schema,
+                    should_return_http_response,
+                    automatic_continuation,
                 )
                 if not token:
                     break
@@ -308,10 +334,9 @@ class Client(_client.SyncClient[BaseApiClient]):
             replies = _function_calling.get_function_response_parts(result, functions)
             if not replies:
                 break
-            history = _requests.function_followup(
-                contents, history, [model_turn], replies
+            history, body = _requests.function_followup(
+                body, contents, history, [model_turn], replies
             )
-            body = _requests.followup_body(body, history)
 
         if include_history:
             result.automatic_function_calling_history = history
@@ -353,10 +378,9 @@ class Client(_client.SyncClient[BaseApiClient]):
                     yield chunk
             if not replies:
                 return
-            history = _requests.function_followup(
-                contents, history, model_output, replies
+            history, body = _requests.function_followup(
+                body, contents, history, model_output, replies
             )
-            body = _requests.followup_body(body, history)
 
     def _stream_turn(
         self,
@@ -510,18 +534,14 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
             raise ValueError("Raw HTTP responses are unavailable when streaming.")
         method = "streamGenerateContent" if stream else "generateContent"
         path = f"{_requests.model_path(model)}:{method}"
-        normalized = _requests.normalize_tools(tools)
-        options = (
-            _requests.snake_keys(automatic_function_calling)
-            if automatic_function_calling
-            else None
+        tools, limit, functions, include_history = _prepare_tools(
+            tools, automatic_function_calling, allow_async=True
         )
-        automatic = _function_calling.prepare(normalized, options, allow_async=True)
         body = _requests.prepare_create(
             contents,
             params,
             system_instruction=system_instruction,
-            tools=normalized if tools is not None else None,
+            tools=tools,
             tool_config=tool_config,
             generation_config=generation_config,
             response_schema=response_schema,
@@ -530,12 +550,8 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         schema = (
             response_schema if response_schema is not None else response_json_schema
         )
-        limit, functions = automatic or (1, {})
         if functions and limit > 1 and not should_return_http_response:
             http_options = _tool_http_options(http_options, body["tools"])
-        include_history = automatic is not None and not (
-            options and options.get("ignore_call_history")
-        )
         if stream:
             return self._create_stream(
                 path,
@@ -557,18 +573,13 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
                 response = await self._api_client.async_request(
                     "post", path, _requests.resume(body, token), http_options
                 )
-                part = _decode_response(
-                    self, response, _Response, schema, should_return_http_response
-                )
-                result = (
-                    part
-                    if result is None
-                    else _continuation.merge_responses(result, part)
-                )
-                if token is not None:
-                    result.parsed = _parse_structured_output(result, schema)
-                token = (
-                    _continuation.next_token(part) if automatic_continuation else None
+                result, token = _decode_generation(
+                    self,
+                    response,
+                    result,
+                    schema,
+                    should_return_http_response,
+                    automatic_continuation,
                 )
                 if not token:
                     break
@@ -581,10 +592,9 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
             )
             if not replies:
                 break
-            history = _requests.function_followup(
-                contents, history, [model_turn], replies
+            history, body = _requests.function_followup(
+                body, contents, history, [model_turn], replies
             )
-            body = _requests.followup_body(body, history)
 
         if include_history:
             result.automatic_function_calling_history = history
@@ -626,10 +636,9 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
                     yield chunk
             if not replies:
                 return
-            history = _requests.function_followup(
-                contents, history, model_output, replies
+            history, body = _requests.function_followup(
+                body, contents, history, model_output, replies
             )
-            body = _requests.followup_body(body, history)
 
     async def _stream_turn(
         self,

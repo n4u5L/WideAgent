@@ -32,12 +32,10 @@ def model_path(model: str) -> str:
     return model if model.startswith(("models/", "tunedModels/")) else f"models/{model}"
 
 
-def list_params(params: types.ListModelsParams | None) -> types.ListModelsParams:
-    settings: types.ListModelsParams = snake_keys(params) if params else {}
+def list_params(params: types.ListModelsParams) -> types.ListModelsParams:
+    settings = snake_keys(params)
     if unknown := settings.keys() - types.ListModelsParams.__annotations__.keys():
         raise TypeError(f"Unexpected list parameters: {', '.join(sorted(unknown))}")
-    if settings.get("query_base") is None:
-        settings["query_base"] = True
     return settings
 
 
@@ -169,11 +167,12 @@ def contents_body(value: types.ContentListUnion) -> list[dict[str, Any]]:
 
 
 def function_followup(
+    body: dict[str, Any],
     contents: types.ContentListUnion,
     history: list[types.Content],
     model_output: list[types.Content],
     replies: list[types.Part],
-) -> list[types.Content]:
+) -> tuple[list[types.Content], dict[str, Any]]:
     """Start a new model turn with all calls followed by a single user reply."""
     if not history:
         history = [
@@ -185,7 +184,11 @@ def function_followup(
             for item in _messages(contents)
         ]
     user_turn = types.Content(role="user", parts=replies)
-    return [*history, *model_output, user_turn]
+    history = [*history, *model_output, user_turn]
+    updated = {**body, "contents": contents_body(history)}
+    # A tool reply starts a new turn, independent of the last checkpoint.
+    updated.pop("continuationToken", None)
+    return history, updated
 
 
 def _response_schema(value: Any) -> dict[str, Any]:
@@ -266,7 +269,7 @@ def _tools(tools: list[types.ToolParam | Callable[..., Any]]) -> list[dict[str, 
 
 def prepare_create(
     contents: types.ContentListUnion,
-    params: types.GenerateContentParams | None,
+    params: types.GenerateContentParams,
     *,
     system_instruction: types.ContentUnion | None,
     tools: types.Tools | None,
@@ -275,11 +278,9 @@ def prepare_create(
     response_schema: Any,
     response_json_schema: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    fields = snake_keys(params) if params else {}
+    fields = snake_keys(params)
     if conflicts := fields.keys() & {
-        "contents",
         "system_instruction",
-        "tools",
         "tool_config",
         "generation_config",
         "http_options",
@@ -320,10 +321,3 @@ def resume(body: dict[str, Any], token: bytes | None) -> dict[str, Any]:
     if token is None:
         return body
     return {**body, "continuationToken": types._api_fields(token)}
-
-
-def followup_body(body: dict[str, Any], history: list[types.Content]) -> dict[str, Any]:
-    """A tool reply starts a new turn, independent of the last checkpoint."""
-    updated = {**body, "contents": contents_body(history)}
-    updated.pop("continuationToken", None)
-    return updated
