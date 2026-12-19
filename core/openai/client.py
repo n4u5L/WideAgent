@@ -3,7 +3,7 @@
 import json
 from collections.abc import AsyncGenerator, Generator
 from contextlib import aclosing, closing
-from typing import Literal, TypeVar, overload
+from typing import Literal, TypeVar, Unpack, overload
 
 from pydantic import TypeAdapter
 
@@ -83,8 +83,8 @@ class Client(_client.SyncClient[BaseApiClient]):
     def list(
         self,
         *,
-        params: types.ListModelsParams | None = None,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ListModelsParams],
     ) -> types.ListModelsResponse:
         """Fetch a standard model list or Codex catalog in one request."""
         path, query = _requests.prepare_list_models(params)
@@ -99,8 +99,8 @@ class Client(_client.SyncClient[BaseApiClient]):
         tools: types.ResponseTools | None = None,
         tool_choice: types.ResponseToolChoice | None = None,
         text: types.ResponseTextParam | None = None,
-        params: types.CountTokensParams | None = None,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.CountTokensParams],
     ) -> types.CountTokensResponse:
         """Count input tokens for a Responses API request."""
         body = _requests.prepare_response(
@@ -120,9 +120,9 @@ class Client(_client.SyncClient[BaseApiClient]):
         tools: types.ResponseTools | None = None,
         tool_choice: types.ResponseToolChoice | None = None,
         text: types.ResponseTextParam | None = None,
-        params: types.ResponseCreateParams | None = None,
         stream: Literal[False] = False,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ResponseCreateParams],
     ) -> types.Response: ...
 
     @overload
@@ -134,9 +134,9 @@ class Client(_client.SyncClient[BaseApiClient]):
         tools: types.ResponseTools | None = None,
         tool_choice: types.ResponseToolChoice | None = None,
         text: types.ResponseTextParam | None = None,
-        params: types.ResponseCreateParams | None = None,
         stream: Literal[True],
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ResponseCreateParams],
     ) -> Generator[types.ResponseStreamEvent, None, None]: ...
 
     def create_response(
@@ -147,9 +147,9 @@ class Client(_client.SyncClient[BaseApiClient]):
         tools: types.ResponseTools | None = None,
         tool_choice: types.ResponseToolChoice | None = None,
         text: types.ResponseTextParam | None = None,
-        params: types.ResponseCreateParams | None = None,
         stream: bool = False,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ResponseCreateParams],
     ) -> types.Response | Generator[types.ResponseStreamEvent, None, None]:
         """Create a response or stream named Responses API events.
 
@@ -182,9 +182,9 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        params: types.ChatCompletionCreateParams | None = None,
         stream: Literal[False] = False,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ChatCompletionCreateParams],
     ) -> types.ChatCompletion: ...
 
     @overload
@@ -193,9 +193,9 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        params: types.ChatCompletionCreateParams | None = None,
         stream: Literal[True],
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ChatCompletionCreateParams],
     ) -> Generator[types.ChatCompletionChunk, None, None]: ...
 
     def create_chat_completion(
@@ -203,9 +203,9 @@ class Client(_client.SyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        params: types.ChatCompletionCreateParams | None = None,
         stream: bool = False,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ChatCompletionCreateParams],
     ) -> types.ChatCompletion | Generator[types.ChatCompletionChunk, None, None]:
         """Create a chat completion or stream incremental choice deltas.
 
@@ -250,8 +250,8 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
     async def list(
         self,
         *,
-        params: types.ListModelsParams | None = None,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ListModelsParams],
     ) -> types.ListModelsResponse:
         """Fetch a standard model list or Codex catalog in one request."""
         path, query = _requests.prepare_list_models(params)
@@ -268,8 +268,8 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         tools: types.ResponseTools | None = None,
         tool_choice: types.ResponseToolChoice | None = None,
         text: types.ResponseTextParam | None = None,
-        params: types.CountTokensParams | None = None,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.CountTokensParams],
     ) -> types.CountTokensResponse:
         """Count input tokens for a Responses API request."""
         body = _requests.prepare_response(
@@ -289,9 +289,9 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         tools: types.ResponseTools | None = None,
         tool_choice: types.ResponseToolChoice | None = None,
         text: types.ResponseTextParam | None = None,
-        params: types.ResponseCreateParams | None = None,
         stream: Literal[False] = False,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ResponseCreateParams],
     ) -> types.Response: ...
 
     @overload
@@ -303,9 +303,9 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         tools: types.ResponseTools | None = None,
         tool_choice: types.ResponseToolChoice | None = None,
         text: types.ResponseTextParam | None = None,
-        params: types.ResponseCreateParams | None = None,
         stream: Literal[True],
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ResponseCreateParams],
     ) -> AsyncGenerator[types.ResponseStreamEvent, None]: ...
 
     async def create_response(
@@ -316,9 +316,9 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         tools: types.ResponseTools | None = None,
         tool_choice: types.ResponseToolChoice | None = None,
         text: types.ResponseTextParam | None = None,
-        params: types.ResponseCreateParams | None = None,
         stream: bool = False,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ResponseCreateParams],
     ) -> types.Response | AsyncGenerator[types.ResponseStreamEvent, None]:
         """Create a response or stream named Responses API events.
 
@@ -353,9 +353,9 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        params: types.ChatCompletionCreateParams | None = None,
         stream: Literal[False] = False,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ChatCompletionCreateParams],
     ) -> types.ChatCompletion: ...
 
     @overload
@@ -364,9 +364,9 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        params: types.ChatCompletionCreateParams | None = None,
         stream: Literal[True],
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ChatCompletionCreateParams],
     ) -> AsyncGenerator[types.ChatCompletionChunk, None]: ...
 
     async def create_chat_completion(
@@ -374,9 +374,9 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         *,
         model: str,
         messages: types.ChatMessages,
-        params: types.ChatCompletionCreateParams | None = None,
         stream: bool = False,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ChatCompletionCreateParams],
     ) -> types.ChatCompletion | AsyncGenerator[types.ChatCompletionChunk, None]:
         """Create a chat completion or stream incremental choice deltas.
 

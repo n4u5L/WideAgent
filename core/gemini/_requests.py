@@ -34,6 +34,8 @@ def model_path(model: str) -> str:
 
 def list_params(params: types.ListModelsParams | None) -> types.ListModelsParams:
     settings: types.ListModelsParams = snake_keys(params) if params else {}
+    if unknown := settings.keys() - types.ListModelsParams.__annotations__.keys():
+        raise TypeError(f"Unexpected list parameters: {', '.join(sorted(unknown))}")
     if settings.get("query_base") is None:
         settings["query_base"] = True
     return settings
@@ -281,8 +283,12 @@ def prepare_create(
         "tool_config",
         "generation_config",
         "http_options",
+        "params",
+        "extra_headers",
+        "extra_query",
+        "extra_body",
     }:
-        raise ValueError(f"Pass {', '.join(sorted(conflicts))} as method arguments.")
+        raise TypeError(f"Unexpected body parameters: {', '.join(sorted(conflicts))}")
     body = types._api_fields(fields)
     body["contents"] = contents_body(contents)
     if system_instruction is not None:

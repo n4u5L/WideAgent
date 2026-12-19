@@ -4,6 +4,7 @@ from typing import Any, Literal, TypedDict
 
 import httpx2
 from pydantic import (
+    AliasChoices,
     BaseModel,
     ConfigDict,
     Field,
@@ -91,6 +92,7 @@ class HttpOptions(CamelCaseModel):
     )
     headers: dict[str, str] | None = Field(
         default=None,
+        validation_alias=AliasChoices("headers", "extra_headers", "extraHeaders"),
         repr=False,
         description="Requests cannot override Host or the provider's authentication headers.",
     )
@@ -117,7 +119,8 @@ class HttpOptions(CamelCaseModel):
         default=None, description="Asynchronous client managed by the caller."
     )
     extra_body: dict[str, Any] | None = Field(
-        default=None, description="Additional fields for the request body."
+        default=None,
+        description="Client defaults fill missing fields. Per-request extras override ordinary body fields.",
     )
     retry_options: HttpRetryOptions | None = Field(
         default=None, description="Retry policy. Retries are disabled by default."
@@ -174,6 +177,7 @@ class HttpOptionsParam(TypedDict, total=False):
     base_url_resource_scope: Literal["COLLECTION"] | None
     api_version: str | None
     headers: dict[str, str] | None
+    extra_headers: dict[str, str] | None
     extra_query: dict[str, Any] | None
     timeout: int | None
     client_args: dict[str, Any] | None

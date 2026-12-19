@@ -207,16 +207,21 @@ class HttpClient:
             updates["extra_query"] = (defaults.extra_query or {}) | patch.extra_query
         return defaults.model_copy(update=updates)
 
+    def _merge_body(
+        self, data: dict[str, object], extra: dict[str, Any], *, defaults: bool = False
+    ) -> dict[str, object]:
+        return extra | data if defaults else data | extra
+
     def _headers_and_body(
         self, method: str, data: _Body, options: HttpOptions
     ) -> tuple[dict[str, str] | None, _Body]:
         """Apply provider-specific headers and body options before serialization."""
-        if options.extra_body and method.lower() != "get" and isinstance(data, dict):
-            extra = options.extra_body
+        if method.lower() != "get" and isinstance(data, dict):
             defaults = self._http_options.extra_body
-            if defaults and extra is not defaults:
-                extra = defaults | extra
-            data = data | extra
+            if defaults:
+                data = self._merge_body(data, defaults, defaults=True)
+            if options.extra_body and options.extra_body is not defaults:
+                data = self._merge_body(data, options.extra_body)
         return options.headers, data
 
     def _prepare_request(

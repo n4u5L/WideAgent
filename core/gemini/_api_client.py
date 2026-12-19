@@ -8,20 +8,6 @@ from ..common._api_client import HttpClient, _Body, _merge_headers
 from .types import HttpOptions
 
 
-def _merge_body(body: dict[str, object], extra: dict[str, Any]) -> dict[str, object]:
-    """Match snake_case and camelCase keys without modifying either input."""
-    result = body.copy()
-    names = {key.replace("_", "").lower(): key for key in body}
-    for key, value in extra.items():
-        name = names.get(key.replace("_", "").lower(), key)
-        current = result.get(name)
-        if isinstance(current, dict) and isinstance(value, dict):
-            result[name] = _merge_body(current, value)
-        else:
-            result[name] = deepcopy(value)
-    return result
-
-
 class BaseApiClient(HttpClient):
     """Send Gemini API requests using v1beta by default."""
 
@@ -31,18 +17,52 @@ class BaseApiClient(HttpClient):
     def _auth_headers(self) -> dict[str, str]:
         return {"x-goog-api-key": self.api_key}
 
+    def _merge_body(
+        self, data: dict[str, object], extra: dict[str, Any], *, defaults: bool = False
+    ) -> dict[str, object]:
+        """Keep the API field spelling when an extension uses snake_case."""
+        result = data.copy()
+        names = {key.replace("_", "").lower(): key for key in data}
+        for key, value in extra.items():
+            name = names.setdefault(key.replace("_", "").lower(), key)
+            current = result.get(name)
+            if isinstance(current, dict) and isinstance(value, dict):
+                if defaults and name in ("responseSchema", "responseJsonSchema"):
+                    continue
+                result[name] = self._merge_body(current, value, defaults=defaults)
+            elif not defaults or name not in result:
+                result[name] = deepcopy(value)
+        return result
+
     def _headers_and_body(
         self, method: str, data: _Body, options: HttpOptions
     ) -> tuple[dict[str, str] | None, _Body]:
-        headers = options.headers
+        if isinstance(data, dict):
+            # Routing metadata is separate from the JSON body.
+            data = {k: v for k, v in data.items() if not k.startswith("_")}
+        headers, body = super()._headers_and_body(method, data, options)
         if timeout := options.timeout_seconds:
             headers = _merge_headers(
                 {"X-Server-Timeout": str(math.ceil(timeout))}, headers
             )
 
-        if isinstance(data, dict):
-            # Routing metadata is separate from the JSON body.
-            data = {k: v for k, v in data.items() if not k.startswith("_")}
-            if options.extra_body:
-                data = _merge_body(data, options.extra_body)
-        return headers, data
+        if isinstance(data, dict) and isinstance(body, dict) and body is not data:
+            if (
+                "continuationToken" in data
+                and body.get("continuationToken") != data["continuationToken"]
+            ):
+                raise ValueError(
+                    "extra_body cannot replace an active continuation token."
+                )
+            config = data.get("generationConfig")
+            merged = body.get("generationConfig")
+            schemas = {"responseSchema", "responseJsonSchema"}
+            if isinstance(config, dict) and schemas.intersection(config):
+                for field in schemas:
+                    if not isinstance(merged, dict) or merged.get(field) != config.get(
+                        field
+                    ):
+                        raise ValueError(
+                            f"extra_body cannot replace generationConfig.{field}."
+                        )
+        return headers, body

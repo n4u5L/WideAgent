@@ -24,6 +24,8 @@ def prepare_list_models(
 ) -> tuple[str, dict[str, str]]:
     if not params:
         return "models", {}
+    if unknown := params.keys() - types.ListModelsParams.__annotations__.keys():
+        raise TypeError(f"Unexpected list parameters: {', '.join(sorted(unknown))}")
     endpoint = params.get("endpoint", "models")
     if endpoint not in ("models", "codex"):
         raise ValueError("Expected endpoint 'models' or 'codex'.")
@@ -38,7 +40,17 @@ def prepare_list_models(
     return path, query
 
 
-_POST_ARGS = {"model", "input", "messages", "stream", "http_options"}
+_POST_ARGS = {
+    "model",
+    "input",
+    "messages",
+    "stream",
+    "http_options",
+    "params",
+    "extra_body",
+    "extra_query",
+    "extra_headers",
+}
 _RESPONSE_ARGS = _POST_ARGS | {"tools", "tool_choice", "text"}
 _HISTORY = TypeAdapter(list[Any])
 
@@ -195,7 +207,7 @@ def prepare_response(
 ) -> dict[str, object]:
     """Use identical input, tool and format representations for counting and creation."""
     if params and (conflicts := params.keys() & _RESPONSE_ARGS):
-        raise ValueError(f"Pass {', '.join(sorted(conflicts))} as method arguments.")
+        raise TypeError(f"Unexpected body parameters: {', '.join(sorted(conflicts))}")
     body: dict[str, object] = {"model": model, **(params or {})}
     if input is not None:
         body["input"] = _response_input(input)
@@ -220,7 +232,7 @@ def prepare_create_chat_completion(
     stream: bool,
 ) -> dict[str, object]:
     if params and (conflicts := params.keys() & _POST_ARGS):
-        raise ValueError(f"Pass {', '.join(sorted(conflicts))} as method arguments.")
+        raise TypeError(f"Unexpected body parameters: {', '.join(sorted(conflicts))}")
     body: dict[str, object] = {
         "model": model,
         **(params or {}),

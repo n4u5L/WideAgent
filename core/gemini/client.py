@@ -5,7 +5,7 @@ from collections.abc import AsyncGenerator, Generator
 from contextlib import aclosing, closing
 from enum import EnumMeta
 from functools import partial
-from typing import Any, Literal, TypeVar, overload
+from typing import Any, Literal, TypeVar, Unpack, overload
 
 import httpx2
 from pydantic import TypeAdapter
@@ -24,6 +24,22 @@ _ResponseT = TypeVar(
     types.Model,
     types.ListModelsResponse,
 )
+
+
+def _tool_http_options(
+    http_options: types.HttpOptionsInput | None, tools: object
+) -> types.HttpOptions | None:
+    """Keep the remote declarations consistent with locally registered functions."""
+    if http_options is None:
+        return None
+    options = types.HttpOptions.model_validate(http_options)
+    if options.extra_body:
+        for key, value in options.extra_body.items():
+            if key.replace("_", "").lower() == "tools" and value != tools:
+                raise ValueError(
+                    "extra_body cannot replace tools during automatic calling."
+                )
+    return options
 
 
 def _model_data(data: Any) -> Any:
@@ -134,8 +150,8 @@ class Client(_client.SyncClient[BaseApiClient]):
     def list(
         self,
         *,
-        params: types.ListModelsParams | None = None,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ListModelsParams],
     ) -> Pager[types.Model]:
         """Fetch the first page and reuse its HTTP options for subsequent pages."""
         params = _requests.list_params(params)
@@ -167,12 +183,12 @@ class Client(_client.SyncClient[BaseApiClient]):
         response_schema: Any = None,
         response_json_schema: dict[str, Any] | None = None,
         generation_config: types.GenerationConfig | None = None,
-        params: types.GenerateContentParams | None = None,
         automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
         automatic_continuation: bool = True,
         should_return_http_response: bool = False,
         http_options: types.HttpOptionsInput | None = None,
         stream: Literal[False] = False,
+        **params: Unpack[types.GenerateContentParams],
     ) -> _Response: ...
 
     @overload
@@ -187,12 +203,12 @@ class Client(_client.SyncClient[BaseApiClient]):
         response_schema: Any = None,
         response_json_schema: dict[str, Any] | None = None,
         generation_config: types.GenerationConfig | None = None,
-        params: types.GenerateContentParams | None = None,
         automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
         automatic_continuation: bool = True,
         should_return_http_response: bool = False,
         http_options: types.HttpOptionsInput | None = None,
         stream: Literal[True],
+        **params: Unpack[types.GenerateContentParams],
     ) -> Generator[_Response, None, None]: ...
 
     def create(
@@ -206,16 +222,16 @@ class Client(_client.SyncClient[BaseApiClient]):
         response_schema: Any = None,
         response_json_schema: dict[str, Any] | None = None,
         generation_config: types.GenerationConfig | None = None,
-        params: types.GenerateContentParams | None = None,
         automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
         automatic_continuation: bool = True,
         should_return_http_response: bool = False,
         http_options: types.HttpOptionsInput | None = None,
         stream: bool = False,
+        **params: Unpack[types.GenerateContentParams],
     ) -> _Response | Generator[_Response, None, None]:
         """Generate content with optional automatic continuation and Python tools.
 
-        Use params for top-level request fields and generation_config for sampling
+        Pass top-level fields as keywords and use generation_config for sampling
         and output settings. Pass candidate.content back intact to retain signatures.
         Set automatic_function_calling.disable to handle calls manually.
         """
@@ -244,6 +260,8 @@ class Client(_client.SyncClient[BaseApiClient]):
             response_schema if response_schema is not None else response_json_schema
         )
         limit, functions = automatic or (1, {})
+        if functions and limit > 1 and not should_return_http_response:
+            http_options = _tool_http_options(http_options, body["tools"])
         include_history = automatic is not None and not (
             options and options.get("ignore_call_history")
         )
@@ -401,8 +419,8 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
     async def list(
         self,
         *,
-        params: types.ListModelsParams | None = None,
         http_options: types.HttpOptionsInput | None = None,
+        **params: Unpack[types.ListModelsParams],
     ) -> AsyncPager[types.Model]:
         """Fetch the first page and reuse its HTTP options for subsequent pages."""
         params = _requests.list_params(params)
@@ -436,12 +454,12 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         response_schema: Any = None,
         response_json_schema: dict[str, Any] | None = None,
         generation_config: types.GenerationConfig | None = None,
-        params: types.GenerateContentParams | None = None,
         automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
         automatic_continuation: bool = True,
         should_return_http_response: bool = False,
         http_options: types.HttpOptionsInput | None = None,
         stream: Literal[False] = False,
+        **params: Unpack[types.GenerateContentParams],
     ) -> _Response: ...
 
     @overload
@@ -456,12 +474,12 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         response_schema: Any = None,
         response_json_schema: dict[str, Any] | None = None,
         generation_config: types.GenerationConfig | None = None,
-        params: types.GenerateContentParams | None = None,
         automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
         automatic_continuation: bool = True,
         should_return_http_response: bool = False,
         http_options: types.HttpOptionsInput | None = None,
         stream: Literal[True],
+        **params: Unpack[types.GenerateContentParams],
     ) -> AsyncGenerator[_Response, None]: ...
 
     async def create(
@@ -475,16 +493,16 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         response_schema: Any = None,
         response_json_schema: dict[str, Any] | None = None,
         generation_config: types.GenerationConfig | None = None,
-        params: types.GenerateContentParams | None = None,
         automatic_function_calling: types.AutomaticFunctionCallingConfig | None = None,
         automatic_continuation: bool = True,
         should_return_http_response: bool = False,
         http_options: types.HttpOptionsInput | None = None,
         stream: bool = False,
+        **params: Unpack[types.GenerateContentParams],
     ) -> _Response | AsyncGenerator[_Response, None]:
         """Generate content with optional automatic continuation and Python tools.
 
-        Use params for top-level request fields and generation_config for sampling
+        Pass top-level fields as keywords and use generation_config for sampling
         and output settings. Pass candidate.content back intact to retain signatures.
         Set automatic_function_calling.disable to handle calls manually.
         """
@@ -513,6 +531,8 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
             response_schema if response_schema is not None else response_json_schema
         )
         limit, functions = automatic or (1, {})
+        if functions and limit > 1 and not should_return_http_response:
+            http_options = _tool_http_options(http_options, body["tools"])
         include_history = automatic is not None and not (
             options and options.get("ignore_call_history")
         )
