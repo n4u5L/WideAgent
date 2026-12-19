@@ -319,6 +319,16 @@ class ChatCompletionToolParam(TypedDict, total=False):
 
 
 ToolChoiceParam = Literal["none", "auto", "required"] | dict[str, Any]
+ResponseTools = Sequence[ResponseToolParam | Callable[..., Any]]
+# "required" lets the model choose one or more tools. Name a function
+# to force that call, or use "allowed_tools" to restrict the choices.
+# https://developers.openai.com/api/docs/guides/function-calling#tool-choice
+ResponseToolChoice = (
+    ToolChoiceParam
+    | ResponseToolReferenceParam
+    | ResponseAllowedToolsParam
+    | Callable[..., Any]
+)
 
 
 class _RequestParams(TypedDict, total=False):
@@ -337,18 +347,6 @@ class _ResponseContextParams(_RequestParams, total=False):
     instructions: str | None
     previous_response_id: str | None
     reasoning: ReasoningParam | None
-    text: ResponseTextParam | None
-    # "required" lets the model choose one or more tools. Name a function
-    # to force that call, or use "allowed_tools" to restrict the choices.
-    # https://developers.openai.com/api/docs/guides/function-calling#tool-choice
-    tool_choice: (
-        ToolChoiceParam
-        | ResponseToolReferenceParam
-        | ResponseAllowedToolsParam
-        | Callable[..., Any]
-        | None
-    )
-    tools: Sequence[ResponseToolParam | Callable[..., Any]] | None
     # "auto" can discard the oldest items to fit the context window.
     # For an encrypted replacement, request compaction via context_management.
     # https://developers.openai.com/api/reference/resources/responses/methods/create
@@ -356,7 +354,7 @@ class _ResponseContextParams(_RequestParams, total=False):
 
 
 class CountTokensParams(_ResponseContextParams, total=False):
-    """Context and tool settings used when counting Responses API input tokens."""
+    """Additional context settings for counting Responses API input tokens."""
 
     personality: str | None
 

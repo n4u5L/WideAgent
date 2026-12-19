@@ -43,7 +43,7 @@ def prepare_list_models(
     return path, query, params.get("http_options")
 
 
-_PostRequest = tuple[str, dict[str, object], types.HttpOptionsInput | None]
+_PostData = tuple[dict[str, object], types.HttpOptionsInput | None]
 _HISTORY = TypeAdapter(list[Any])
 
 
@@ -171,77 +171,61 @@ def _text_format(model: type[BaseModel]) -> types.ResponseTextFormatParam:
 
 
 def _prepare_post(
-    path: str,
-    request: dict[str, object],
+    body: dict[str, object],
     params: types._RequestParams | None,
     *,
     stream: bool = False,
-) -> _PostRequest:
+) -> _PostData:
     if stream:
-        request["stream"] = True
+        body["stream"] = True
     if not params:
-        return path, request, None
+        return body, None
     # Method arguments control the input and how the response is consumed.
     if params.keys() & {"model", "input", "messages", "stream"}:
         raise ValueError("Pass model, input, messages and stream as method arguments.")
-    request.update((k, v) for k, v in params.items() if k != "http_options")
-    return path, request, params.get("http_options")
+    body.update((k, v) for k, v in params.items() if k != "http_options")
+    return body, params.get("http_options")
 
 
-def _prepare_response(
-    path: str,
+def prepare_response(
     model: str,
     input: types.ResponseInput | None,
     params: types._ResponseContextParams | None,
     *,
+    tools: types.ResponseTools | None = None,
+    tool_choice: types.ResponseToolChoice | None = None,
+    text: types.ResponseTextParam | None = None,
     stream: bool = False,
-) -> _PostRequest:
+) -> _PostData:
     """Use identical input, tool and format representations for counting and creation."""
+    if params and params.keys() & {"tools", "tool_choice", "text"}:
+        raise ValueError("Pass tools, tool_choice and text as method arguments.")
+
     body: dict[str, object] = {"model": model}
     if input is not None:
         body["input"] = _response_input(input)
-    path, body, options = _prepare_post(path, body, params, stream=stream)
-    if not params:
-        return path, body, options
-
-    tools = params.get("tools")
     if tools is not None:
         body["tools"] = _tool_list(tools, references=False)
-    choice = params.get("tool_choice")
-    if callable(choice):
-        body["tool_choice"] = _tool(choice, reference=True)
-    elif isinstance(choice, dict) and choice.get("type") == "allowed_tools":
+    if callable(tool_choice):
+        body["tool_choice"] = _tool(tool_choice, reference=True)
+    elif isinstance(tool_choice, dict) and tool_choice.get("type") == "allowed_tools":
         # Restrict selection through tool_choice while keeping the complete
         # tools list stable across requests for prompt caching.
         # https://developers.openai.com/api/docs/guides/function-calling#tool-choice
-        if "tools" not in choice:
+        allowed = tool_choice.get("tools")
+        if not isinstance(allowed, Iterable):
             raise ValueError("An allowed_tools choice requires a tools list.")
         body["tool_choice"] = {
-            **choice,
-            "tools": _tool_list(choice["tools"], references=True),
+            **tool_choice,
+            "tools": _tool_list(allowed, references=True),
         }
-    text = params.get("text")
-    if text and isinstance(fmt := text.get("format"), type):
-        body["text"] = {**text, "format": _text_format(fmt)}
-    return path, body, options
-
-
-def prepare_count_tokens(
-    model: str,
-    input: types.ResponseInput,
-    params: types.CountTokensParams | None,
-) -> _PostRequest:
-    return _prepare_response("responses/input_tokens", model, input, params)
-
-
-def prepare_create_response(
-    model: str,
-    input: types.ResponseInput | None,
-    params: types.ResponseCreateParams | None,
-    *,
-    stream: bool,
-) -> _PostRequest:
-    return _prepare_response("responses", model, input, params, stream=stream)
+    elif tool_choice is not None:
+        body["tool_choice"] = tool_choice
+    if text is not None:
+        if isinstance(fmt := text.get("format"), type):
+            text = {**text, "format": _text_format(fmt)}
+        body["text"] = text
+    return _prepare_post(body, params, stream=stream)
 
 
 def prepare_create_chat_completion(
@@ -250,9 +234,9 @@ def prepare_create_chat_completion(
     params: types.ChatCompletionCreateParams | None,
     *,
     stream: bool,
-) -> _PostRequest:
-    request: dict[str, object] = {
+) -> _PostData:
+    body: dict[str, object] = {
         "model": model,
         "messages": _history(messages, types.ChatCompletionMessage),
     }
-    return _prepare_post("chat/completions", request, params, stream=stream)
+    return _prepare_post(body, params, stream=stream)
