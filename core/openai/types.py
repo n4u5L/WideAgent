@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable, Iterable, Sequence
+from copy import deepcopy
 from typing import Any, Literal, Required, TypedDict, cast
 
 from pydantic import BaseModel, Field, PrivateAttr
@@ -528,6 +529,7 @@ class ResponseInputItemParam(TypedDict, total=False):
     phase: str | None
     call_id: str
     name: str
+    # Sent as supplied. Use a JSON string for OpenAI function_call items.
     arguments: str | dict[str, Any]
     input: str
     namespace: str
@@ -573,9 +575,9 @@ class ResponseOutputItem(_BaseModel):
             or self.status not in (None, "completed")
         ):
             return None
-        args = self.arguments
-        if isinstance(args, str):
-            args = json.loads(args)
+        if isinstance(self.arguments, dict):
+            return deepcopy(self.arguments)
+        args = json.loads(self.arguments)
         if not isinstance(args, dict):
             raise TypeError("Function arguments must be a JSON object.")
         return args
@@ -599,7 +601,7 @@ class ResponseOutputItem(_BaseModel):
             "output": output,
         }
         if self.caller is not None:
-            reply["caller"] = self.caller
+            reply["caller"] = deepcopy(self.caller)
         return reply
 
 
@@ -713,7 +715,7 @@ class Response(_APIResponse):
         *,
         compact: bool = False,
     ) -> list[ResponseInputItem]:
-        """Append this response and any tool results or new message to local history.
+        """Build editable input without sharing nested data with the original turn.
 
         Use the final response for streams. With compact=True the returned list
         can start at the latest encrypted compaction. The original is untouched.
@@ -734,16 +736,16 @@ class Response(_APIResponse):
                     break
         if followup is not None:
             items.extend(response_input_items(followup))
-        return items
+        return deepcopy(items)
 
     @property
     def tool_calls(self) -> list[ResponseOutputItem]:
-        """Function and custom calls in output order, including parallel calls."""
+        """Detached calls in output order. Edit next_input() to change replay."""
         # The API supplies both clock_call and clock_call_output. Replay
         # the pair in history without sending another result for that call.
         # https://developers.openai.com/api/docs/guides/persistent-reasoning#read-timing-items
         return [
-            item
+            item.model_copy(deep=True)
             for item in self.output or ()
             if isinstance(item, ResponseOutputItem) and item.type in _TOOL_CALLS
         ]
@@ -871,6 +873,14 @@ class ChatCompletionDelta(_ChatContent):
 class ChatCompletionMessage(_ChatContent):
     role: str
     annotations: list[dict[str, Any]] | None = None
+
+    def to_input(self) -> dict[str, Any]:
+        """Return an editable request message. Prior audio is referenced by ID."""
+        message = self.to_dict()
+        message.pop("annotations", None)
+        if isinstance(self.audio, dict) and "id" in self.audio:
+            message["audio"] = {"id": self.audio["id"]}
+        return message
 
 
 class ChatCompletionMessageParam(TypedDict, total=False):

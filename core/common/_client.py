@@ -1,10 +1,13 @@
 """Shared response construction and lifetime management for API clients."""
 
+import json
 from typing import Any, Generic, Literal, Self, TypeVar
+
+import httpx2
 
 from ._api_client import HttpClient
 from ._models import construct_model
-from .types import ApiModel, HttpOptionsInput
+from .types import ApiModel, HttpOptionsInput, HttpResponse
 
 _ClientT = TypeVar("_ClientT", bound=HttpClient)
 _ModelT = TypeVar("_ModelT", bound=ApiModel)
@@ -35,6 +38,20 @@ class _BaseClient(Generic[_ClientT]):
         elif api_key is not None or http_options is not None:
             raise ValueError("Pass either api_client or api_key and http_options.")
         self._api_client = api_client
+
+    def _decode_json(self, response: HttpResponse) -> Any:
+        data = json.loads(response.body or "")
+        # A successful HTTP stream may subsequently report an API error.
+        if (
+            response._stream_request is not None
+            and isinstance(data, dict)
+            and data.get("error") is not None
+        ):
+            raise httpx2.RequestError(
+                f"{self._api_client_type._stream_error_prefix}: {data['error']}",
+                request=response._stream_request,
+            )
+        return data
 
     def _process_response_data(self, model: type[_ModelT], data: Any) -> _ModelT:
         if self._strict_response_validation or not isinstance(data, dict):

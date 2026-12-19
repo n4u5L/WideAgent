@@ -81,19 +81,43 @@ def _reply(call: types.FunctionCall, payload: dict[str, Any]) -> types.Part:
     return types.Part(function_response=reply)
 
 
+def _completed_calls(
+    contents: list[types.Content], finish_reason: str | None, functions: _FunctionMap
+) -> list[tuple[types.FunctionCall, TypeAdapter[Any]]]:
+    """Only automatically execute a complete candidate, never a partial batch."""
+    if finish_reason != "STOP":
+        return []
+    calls = []
+    for content in contents:
+        for part in content.parts or ():
+            if not isinstance(part, types.Part) or part.function_call is None:
+                continue
+            call = part.function_call
+            # Leave fragmented arguments for the caller, including the last
+            # fragment. An absent args on a complete zero-argument call is valid.
+            if (
+                not isinstance(call, types.FunctionCall)
+                or not isinstance(call.name, str)
+                or call.will_continue
+                or call.partial_args is not None
+                or (call.args is not None and not isinstance(call.args, dict))
+            ):
+                return []
+            # Resolve the whole batch before running the first tool.
+            calls.append((call, functions[call.name]))
+    return calls
+
+
 def response_parts(
-    calls: list[types.FunctionCall], functions: _FunctionMap
+    contents: list[types.Content], finish_reason: str | None, functions: _FunctionMap
 ) -> list[types.Part]:
     """Execute the requested functions in order and preserve their call IDs."""
     parts = []
-    for call in calls:
-        if not isinstance(call.name, str) or not isinstance(call.args, dict):
-            continue
-        function = functions[call.name]
+    for call, function in _completed_calls(contents, finish_reason, functions):
         try:
             # A callable TypeAdapter validates the declared arguments and invokes
             # the function. JSON mode also handles encoded dates and UUIDs.
-            arguments = json.dumps(_normalize_numbers(call.args))
+            arguments = json.dumps(_normalize_numbers(call.args or {}))
             result = function.validate_json(arguments, strict=True)
             payload = {"result": result}
         except Exception as exc:
@@ -102,24 +126,12 @@ def response_parts(
     return parts
 
 
-def get_function_response_parts(
-    response: types.GenerateContentResponse, function_map: _FunctionMap
-) -> list[types.Part]:
-    """Answer the first candidate's function calls in a full response or event."""
-    return response_parts(response.function_calls or [], function_map)
-
-
-async def get_function_response_parts_async(
-    response: types.GenerateContentResponse, function_map: _FunctionMap
+async def response_parts_async(
+    contents: list[types.Content], finish_reason: str | None, functions: _FunctionMap
 ) -> list[types.Part]:
     """Run tools in call order without blocking the event loop on sync functions."""
     parts = []
-    for call in response.function_calls or ():
-        if not isinstance(call.name, str) or (
-            call.args is not None and not isinstance(call.args, dict)
-        ):
-            continue
-        function = function_map[call.name]
+    for call, function in _completed_calls(contents, finish_reason, functions):
         try:
             # The adapter invokes the function. For an async tool this creates
             # a coroutine whose body runs on the caller's event loop.

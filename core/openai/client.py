@@ -1,6 +1,5 @@
 """Public synchronous and asynchronous OpenAI clients."""
 
-import json
 from collections.abc import AsyncGenerator, Generator
 from contextlib import aclosing, closing
 from typing import Literal, TypeVar, Unpack, overload
@@ -16,6 +15,14 @@ _ResponseT = TypeVar("_ResponseT", bound=types.Model | types._APIResponse)
 _LIST_RESPONSE: TypeAdapter[types.ListModelsResponse] = TypeAdapter(
     types.ListModelsResponse
 )
+
+
+class _ResponseOptions(types.ResponseCreateParams, total=False):
+    input: types.ResponseInput | None
+    tools: types.ResponseTools | None
+    tool_choice: types.ResponseToolChoice | None
+    text: types.ResponseTextParam | None
+    http_options: types.HttpOptionsInput | None
 
 
 def _output_format(text: types.ResponseTextParam | None) -> types._OutputFormat:
@@ -35,7 +42,7 @@ def _decode_models(
     response: types.HttpResponse,
 ) -> types.ListModelsResponse:
     """Either catalog can be served from either model list endpoint."""
-    data = json.loads(response.body or "")
+    data = client._decode_json(response)
     if client._strict_response_validation or not isinstance(data, dict):
         result = _LIST_RESPONSE.validate_python(data, context="api_response")
     elif "models" in data and not isinstance(data.get("data"), list):
@@ -53,7 +60,7 @@ def _decode_response(
     result_type: type[_ResponseT],
     text_format: types._OutputFormat = None,
 ) -> _ResponseT:
-    data = json.loads(response.body or "")
+    data = client._decode_json(response)
     result = client._process_response_data(result_type, data)
     if isinstance(result, types._APIResponse):
         result.http_response = types.HttpResponse(headers=response.headers)
@@ -116,13 +123,8 @@ class Client(_client.SyncClient[BaseApiClient]):
         self,
         *,
         model: str,
-        input: types.ResponseInput | None = None,
-        tools: types.ResponseTools | None = None,
-        tool_choice: types.ResponseToolChoice | None = None,
-        text: types.ResponseTextParam | None = None,
         stream: Literal[False] = False,
-        http_options: types.HttpOptionsInput | None = None,
-        **params: Unpack[types.ResponseCreateParams],
+        **params: Unpack[_ResponseOptions],
     ) -> types.Response: ...
 
     @overload
@@ -130,13 +132,8 @@ class Client(_client.SyncClient[BaseApiClient]):
         self,
         *,
         model: str,
-        input: types.ResponseInput | None = None,
-        tools: types.ResponseTools | None = None,
-        tool_choice: types.ResponseToolChoice | None = None,
-        text: types.ResponseTextParam | None = None,
         stream: Literal[True],
-        http_options: types.HttpOptionsInput | None = None,
-        **params: Unpack[types.ResponseCreateParams],
+        **params: Unpack[_ResponseOptions],
     ) -> Generator[types.ResponseStreamEvent, None, None]: ...
 
     def create_response(
@@ -231,6 +228,10 @@ class Client(_client.SyncClient[BaseApiClient]):
         responses = self._api_client.request_streamed("post", path, body, http_options)
         with closing(responses):
             for response in responses:
+                if not response.body:
+                    continue
+                if response.body.strip() == "[DONE]":
+                    return
                 yield _decode_response(self, response, event_type, text_format)
 
 
@@ -285,13 +286,8 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         self,
         *,
         model: str,
-        input: types.ResponseInput | None = None,
-        tools: types.ResponseTools | None = None,
-        tool_choice: types.ResponseToolChoice | None = None,
-        text: types.ResponseTextParam | None = None,
         stream: Literal[False] = False,
-        http_options: types.HttpOptionsInput | None = None,
-        **params: Unpack[types.ResponseCreateParams],
+        **params: Unpack[_ResponseOptions],
     ) -> types.Response: ...
 
     @overload
@@ -299,13 +295,8 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         self,
         *,
         model: str,
-        input: types.ResponseInput | None = None,
-        tools: types.ResponseTools | None = None,
-        tool_choice: types.ResponseToolChoice | None = None,
-        text: types.ResponseTextParam | None = None,
         stream: Literal[True],
-        http_options: types.HttpOptionsInput | None = None,
-        **params: Unpack[types.ResponseCreateParams],
+        **params: Unpack[_ResponseOptions],
     ) -> AsyncGenerator[types.ResponseStreamEvent, None]: ...
 
     async def create_response(
@@ -406,4 +397,8 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         )
         async with aclosing(responses):
             async for response in responses:
+                if not response.body:
+                    continue
+                if response.body.strip() == "[DONE]":
+                    return
                 yield _decode_response(self, response, event_type, text_format)

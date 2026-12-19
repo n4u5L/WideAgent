@@ -8,6 +8,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     field_serializer,
     field_validator,
 )
@@ -28,6 +29,10 @@ class ApiModel(BaseModel):
         arbitrary_types_allowed=True,
         hide_input_in_errors=True,
     )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize protocol fields with aliases, retaining explicit nulls."""
+        return self.model_dump(mode="json", by_alias=True, exclude_unset=True)
 
 
 class CamelCaseModel(ApiModel):
@@ -194,6 +199,7 @@ HttpOptionsInput = HttpOptions | HttpOptionsParam
 class HttpResponse(CamelCaseModel):
     """HTTP headers and optional response text."""
 
+    _stream_request: httpx2.Request | None = PrivateAttr(default=None)
     headers: dict[str, str] | None = Field(
         default=None, description="HTTP response headers."
     )

@@ -193,7 +193,11 @@ class HttpClient:
         if overrides is None:
             return defaults
 
-        patch = HttpOptions.model_validate(overrides)
+        patch = (
+            overrides
+            if isinstance(overrides, HttpOptions)
+            else HttpOptions.model_validate(overrides)
+        )
         if patch.base_url not in (None, self.base_url):
             raise ValueError("base_url cannot be changed per request.")
         for name in patch.headers or ():
@@ -344,7 +348,7 @@ class HttpClient:
             http_method, path, body, http_options, params
         )
         with closing(self._request(build, retry, stream=True)) as response:
-            yield from EventStream(response, self._stream_error_prefix)
+            yield from EventStream(response)
 
     async def async_request_streamed(
         self,
@@ -363,7 +367,7 @@ class HttpClient:
             # Acquire the connection only when the caller starts iterating.
             response = await self._async_request(build, retry, stream=True)
             async with aclosing(response):
-                async for event in EventStream(response, self._stream_error_prefix):
+                async for event in EventStream(response):
                     yield event
 
         return events()

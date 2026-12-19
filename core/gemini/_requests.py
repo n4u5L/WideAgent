@@ -163,29 +163,29 @@ def _messages(
 
 
 def contents_body(value: types.ContentListUnion) -> list[dict[str, Any]]:
-    return types._api_fields(_messages(value))
+    # Alias known fields only. Application JSON and new protocol fields are opaque.
+    contents = []
+    for item in _messages(value):
+        if not isinstance(item, types.Content):
+            item = construct_model(types.Content, item)
+        contents.append(item.to_dict())
+    return contents
 
 
 def function_followup(
     body: dict[str, Any],
-    contents: types.ContentListUnion,
     history: list[types.Content],
     model_output: list[types.Content],
     replies: list[types.Part],
 ) -> tuple[list[types.Content], dict[str, Any]]:
     """Start a new model turn with all calls followed by a single user reply."""
     if not history:
-        history = [
-            item
-            if isinstance(item, types.Content)
-            else construct_model(
-                types.Content, types._api_fields(item, for_history=True)
-            )
-            for item in _messages(contents)
-        ]
+        # Use the exact input already sent, even if the caller edited it meanwhile.
+        history = [construct_model(types.Content, item) for item in body["contents"]]
     user_turn = types.Content(role="user", parts=replies)
-    history = [*history, *model_output, user_turn]
-    updated = {**body, "contents": contents_body(history)}
+    additions = [*model_output, user_turn]
+    history = [*history, *additions]
+    updated = {**body, "contents": [*body["contents"], *contents_body(additions)]}
     # A tool reply starts a new turn, independent of the last checkpoint.
     updated.pop("continuationToken", None)
     return history, updated
@@ -193,7 +193,12 @@ def function_followup(
 
 def _response_schema(value: Any) -> dict[str, Any]:
     """Convert a Python type or schema to Gemini's responseSchema format."""
-    schema = value if isinstance(value, dict) else TypeAdapter(value).json_schema()
+    if isinstance(value, dict):
+        schema = value
+    elif isinstance(value, TypeAdapter):
+        schema = value.json_schema()
+    else:
+        schema = TypeAdapter(value).json_schema()
     definitions = schema.get("$defs", {})
 
     def convert(node: dict[str, Any], refs: tuple[str, ...] = ()) -> dict[str, Any]:
@@ -243,7 +248,9 @@ def _response_schema(value: Any) -> dict[str, Any]:
     return convert(schema)
 
 
-def _tools(tools: list[types.ToolParam | Callable[..., Any]]) -> list[dict[str, Any]]:
+def _tools(
+    tools: types.Tools, functions: Mapping[str, TypeAdapter[Any]]
+) -> list[dict[str, Any]]:
     """Group function declarations in one tool and preserve other tool settings."""
     result = []
     declarations = []
@@ -254,10 +261,11 @@ def _tools(tools: list[types.ToolParam | Callable[..., Any]]) -> list[dict[str, 
             if fields:
                 result.append(fields)
         elif inspect.isfunction(tool) or inspect.ismethod(tool):
+            adapter = functions.get(tool.__name__) or TypeAdapter(cast(Any, tool))
             declaration = types.FunctionDeclarationParam(
                 name=tool.__name__,
                 description=inspect.getdoc(tool),
-                parameters_json_schema=TypeAdapter(cast(Any, tool)).json_schema(),
+                parameters_json_schema=adapter.json_schema(),
             )
             declarations.append(types._api_fields(declaration))
         else:
@@ -273,6 +281,7 @@ def prepare_create(
     *,
     system_instruction: types.ContentUnion | None,
     tools: types.Tools | None,
+    functions: Mapping[str, TypeAdapter[Any]],
     tool_config: types.ToolConfigParam | None,
     generation_config: types.GenerationConfig | None,
     response_schema: Any,
@@ -295,7 +304,7 @@ def prepare_create(
     if system_instruction is not None:
         body["systemInstruction"] = contents_body([system_instruction])[0]
     if tools is not None:
-        body["tools"] = _tools(tools)
+        body["tools"] = _tools(tools, functions)
     if tool_config is not None:
         body["toolConfig"] = types._api_fields(tool_config)
     cached = body.get("cachedContent")
@@ -317,7 +326,7 @@ def prepare_create(
     return body
 
 
-def resume(body: dict[str, Any], token: bytes | None) -> dict[str, Any]:
+def resume(body: dict[str, Any], token: str | bytes | None) -> dict[str, Any]:
     if token is None:
         return body
     return {**body, "continuationToken": types._api_fields(token)}

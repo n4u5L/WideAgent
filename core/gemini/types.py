@@ -3,11 +3,12 @@
 import warnings
 from base64 import urlsafe_b64encode
 from collections.abc import Callable, Iterator, Sequence
+from copy import deepcopy
 from datetime import datetime
 from enum import Enum
-from typing import Annotated, Any, TypedDict
+from typing import Any, TypedDict
 
-from pydantic import Field, PlainSerializer, PrivateAttr
+from pydantic import Field, PrivateAttr
 from pydantic.alias_generators import to_camel
 
 from ..common import types as _common
@@ -33,45 +34,28 @@ _OPAQUE_FIELDS = {
 }
 
 
-def _api_fields(value: Any, *, parent: str = "", for_history: bool = False) -> Any:
-    """Normalize API fields, keeping models and bytes intact for local history."""
-    if for_history and isinstance(value, (_BaseModel, bytes)):
-        return value
+def _api_fields(value: Any) -> Any:
+    """Expand request options only. Content uses its declared protocol fields."""
     if isinstance(value, _BaseModel):
-        return value.model_dump(mode="json", by_alias=True, exclude_unset=True)
+        return value.to_dict()
     if isinstance(value, bytes):
         return urlsafe_b64encode(value).decode("ascii")
     if isinstance(value, Sequence) and not isinstance(value, str):
-        return [_api_fields(item, for_history=for_history) for item in value]
+        return [_api_fields(item) for item in value]
     if isinstance(value, dict):
         result = {}
         for key, item in value.items():
-            if item is None:
-                continue
-            name = to_camel(key)
-            if name in _OPAQUE_FIELDS:
-                result[name] = item
-            elif name == "mediaProcessing" and isinstance(item, str):
-                result[name] = MediaProcessing(item).value
-            elif isinstance(item, str) and (
-                name in ("thoughtSignature", "continuationToken")
-                or (parent == "inlineData" and name == "data")
-            ):
-                # Already encoded. Match the URL-safe alphabet used for bytes.
-                result[name] = item.replace("+", "-").replace("/", "_")
-            else:
-                result[name] = _api_fields(item, parent=name, for_history=for_history)
+            if item is not None:
+                name = to_camel(key)
+                result[name] = item if name in _OPAQUE_FIELDS else _api_fields(item)
         return result
     return value
 
 
-_ApiFields = Annotated[dict[str, Any], PlainSerializer(_api_fields, when_used="json")]
-
-
 class Blob(_BaseModel):
-    """Inline media stored as bytes and encoded as base64 in JSON."""
+    """Preserve encoded media as supplied. Encode Python bytes only on output."""
 
-    data: bytes | None = None
+    data: str | bytes | None = None
     mime_type: str | None = None
     display_name: str | None = None
 
@@ -105,6 +89,8 @@ class MediaProcessing(str, Enum):
 
 
 class FunctionCall(_BaseModel):
+    partial_args: list[dict[str, Any]] | None = None
+    will_continue: bool | None = None
     id: str | None = None
     name: str | None = None
     args: dict[str, Any] | None = None
@@ -115,12 +101,12 @@ class FunctionResponsePart(_BaseModel):
 
     inline_data: Blob | None = None
     file_data: FileData | None = None
-    media_processing: MediaProcessing | None = None
-    media_resolution: _ApiFields | None = None
-    video_metadata: _ApiFields | None = None
-    document_metadata: _ApiFields | None = None
-    spreadsheet_metadata: _ApiFields | None = None
-    audio_metadata: _ApiFields | None = None
+    media_processing: str | MediaProcessing | None = None
+    media_resolution: dict[str, Any] | None = None
+    video_metadata: dict[str, Any] | None = None
+    document_metadata: dict[str, Any] | None = None
+    spreadsheet_metadata: dict[str, Any] | None = None
+    audio_metadata: dict[str, Any] | None = None
 
     @classmethod
     def from_bytes(
@@ -164,25 +150,25 @@ class Part(_BaseModel):
 
     text: str | None = None
     thought: bool | None = None
-    thought_signature: bytes | None = None
+    thought_signature: str | bytes | None = None
     inline_data: Blob | None = None
     file_data: FileData | None = None
     function_call: FunctionCall | None = None
     function_response: FunctionResponse | None = None
-    executable_code: _ApiFields | None = None
-    code_execution_result: _ApiFields | None = None
+    executable_code: dict[str, Any] | None = None
+    code_execution_result: dict[str, Any] | None = None
     tool_call: ToolCall | None = None
     tool_response: ToolResponse | None = None
     part_metadata: dict[str, Any] | None = None
-    media_resolution: _ApiFields | None = None
-    video_metadata: _ApiFields | None = None
-    audio_transcription: _ApiFields | None = None
-    media_processing: MediaProcessing | None = None
-    speech_metadata: _ApiFields | None = None
-    document_metadata: _ApiFields | None = None
-    spreadsheet_metadata: _ApiFields | None = None
-    audio_metadata: _ApiFields | None = None
-    image_metadata: _ApiFields | None = None
+    media_resolution: dict[str, Any] | None = None
+    video_metadata: dict[str, Any] | None = None
+    audio_transcription: dict[str, Any] | None = None
+    media_processing: str | MediaProcessing | None = None
+    speech_metadata: dict[str, Any] | None = None
+    document_metadata: dict[str, Any] | None = None
+    spreadsheet_metadata: dict[str, Any] | None = None
+    audio_metadata: dict[str, Any] | None = None
+    image_metadata: dict[str, Any] | None = None
 
 
 class Content(_BaseModel):
@@ -575,7 +561,7 @@ class RetrievalMetadata(_BaseModel):
 
 class SearchEntryPoint(_BaseModel):
     rendered_content: str | None = None
-    sdk_blob: bytes | None = None
+    sdk_blob: str | bytes | None = None
 
 
 class GroundingMetadataSourceFlaggingUri(_BaseModel):
@@ -602,7 +588,7 @@ class Candidate(_BaseModel):
     content: Content | None = None
     finish_reason: str | None = None
     finish_message: str | None = None
-    continuation_token: bytes | None = None
+    continuation_token: str | bytes | None = None
     token_count: int | None = None
     safety_ratings: list[SafetyRating] | None = None
     citation_metadata: CitationMetadata | None = None
@@ -686,14 +672,17 @@ class GenerateContentResponse(_BaseModel):
         return first.content
 
     @property
-    def parts(self) -> list[Part] | None:
+    def _first_parts(self) -> list[Part] | None:
         content = self._first_content
-        if content is None or not isinstance(content.parts, list):
-            return None
-        return content.parts
+        return content.parts if content and isinstance(content.parts, list) else None
+
+    @property
+    def parts(self) -> list[Part] | None:
+        """Detached view. Replay the candidate's content, including its role."""
+        return deepcopy(self._first_parts)
 
     def _valid_parts(self) -> Iterator[Part]:
-        return (part for part in self.parts or () if isinstance(part, Part))
+        return (part for part in self._first_parts or () if isinstance(part, Part))
 
     @property
     def text(self) -> str | None:
@@ -707,7 +696,7 @@ class GenerateContentResponse(_BaseModel):
     @property
     def function_calls(self) -> list[FunctionCall] | None:
         calls = [
-            part.function_call
+            part.function_call.model_copy(deep=True)
             for part in self._valid_parts()
             if isinstance(part.function_call, FunctionCall)
         ]

@@ -1,7 +1,6 @@
 """Build OpenAI request paths and JSON bodies for both clients."""
 
 import inspect
-import json
 from collections.abc import Iterable, Mapping
 from typing import Any, cast
 from urllib.parse import quote
@@ -39,7 +38,7 @@ def prepare_list_models(
 
 
 _POST_ARGS = {"params", "extra_body", "extra_query", "extra_headers"}
-_HISTORY = TypeAdapter(list[Any])
+_REQUEST_DICT = TypeAdapter(dict[str, Any])
 
 
 def _history(
@@ -55,21 +54,22 @@ def _history(
     # single item, and keep response envelopes (including HTTP headers) out.
     if isinstance(items, (dict, BaseModel)):
         items = [items]
-    elif not isinstance(items, list):
-        items = list(items)
-    if any(not isinstance(item, (dict, model_type)) for item in items):
-        raise TypeError(f"Expected dictionaries or {model_type.__name__} objects.")
-    history = _HISTORY.dump_python(
-        items, mode="json", by_alias=True, exclude_unset=True
-    )
-    if model_type is types.ChatCompletionMessage:
-        # A chat request references prior audio by ID. Citations belong only
-        # to the generated message. Leave explicit request dictionaries alone.
-        for item, message in zip(items, history):
-            if isinstance(item, types.ChatCompletionMessage):
-                message.pop("annotations", None)
-                if isinstance(item.audio, dict) and "id" in item.audio:
-                    message["audio"] = {"id": item.audio["id"]}
+    history = []
+    for item in items:
+        if isinstance(item, dict):
+            history.append(
+                _REQUEST_DICT.dump_python(
+                    item, mode="json", by_alias=True, exclude_unset=True
+                )
+            )
+        elif isinstance(item, model_type):
+            history.append(
+                item.to_input()
+                if isinstance(item, types.ChatCompletionMessage)
+                else item.to_dict()
+            )
+        else:
+            raise TypeError(f"Expected dictionaries or {model_type.__name__} objects.")
     return history
 
 
@@ -81,19 +81,9 @@ def _response_input(input: types.ResponseInput) -> str | list[dict[str, Any]]:
     # on models that check the prefix. Look for prefix_mismatch in the response's
     # input_transformations when diagnosing lost reasoning.
     # https://developers.openai.com/api/docs/guides/reasoning#reasoning-item-removal-across-requests
-    history = _history(items, types.ResponseOutputItem)
-    for original, item in zip(items, history):
-        # Only handwritten function calls get the dict shorthand. Never
-        # re-encode generated argument strings or change opaque replay items.
-        if (
-            isinstance(original, dict)
-            and item.get("type") == "function_call"
-            and isinstance(item.get("arguments"), dict)
-        ):
-            item["arguments"] = json.dumps(
-                item["arguments"], ensure_ascii=False, allow_nan=False
-            )
-    return history
+    # A dictionary can be a saved output item. Its arguments are already
+    # in the caller's chosen wire format, just like those on a typed item.
+    return _history(items, types.ResponseOutputItem)
 
 
 def _tool(value: object, *, reference: bool) -> dict[str, Any]:

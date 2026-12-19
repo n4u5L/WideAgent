@@ -11,13 +11,13 @@ _Model = TypeVar("_Model", bound=types._BaseModel)
 MAX_STREAM_RECONNECTS_WITHOUT_PROGRESS = 3
 
 
-def next_token(response: types.GenerateContentResponse) -> bytes | None:
+def next_token(response: types.GenerateContentResponse) -> str | bytes | None:
     """Only the first candidate determines whether generation can resume."""
     first = response._first_candidate
     if first is None or first.finish_reason not in (None, "CONTINUATION"):
         return None
     token = first.continuation_token
-    return token if isinstance(token, bytes) and token else None
+    return token if isinstance(token, (str, bytes)) and token else None
 
 
 def _shift_grounding(
@@ -154,7 +154,7 @@ def merge_responses(
 class _StreamHop:
     """Observations from one HTTP request within a stream."""
 
-    token: bytes | None = None
+    token: str | bytes | None = None
     finish_reason: str | None = None
     has_prompt_feedback: bool = False
     has_yielded_content: bool = False
@@ -167,12 +167,12 @@ class StreamContinuation:
 
     def __init__(self, enabled: bool) -> None:
         self._enabled = enabled
-        self._resume_token: bytes | None = None
+        self._resume_token: str | bytes | None = None
         self._previous_usage: types.GenerateContentResponseUsageMetadata | None = None
         self._reconnects = 0
         self._last_error: Exception | None = None
 
-    def start_hop(self) -> bytes | None:
+    def start_hop(self) -> str | bytes | None:
         self._hop = _StreamHop()
         return self._resume_token
 
@@ -188,7 +188,7 @@ class StreamContinuation:
         updates: dict[str, Any] = {}
         first = chunk._first_candidate
         if first is not None:
-            if chunk.parts:
+            if chunk._first_parts:
                 hop.has_yielded_content = True
             if first.finish_reason:
                 hop.finish_reason = first.finish_reason
