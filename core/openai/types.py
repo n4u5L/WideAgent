@@ -7,10 +7,16 @@ from typing import Any, Literal, Required, TypedDict, cast
 
 from pydantic import BaseModel, Field, PrivateAttr
 
-from ..common import types as _common
+from ..common import _result, types as _common
+from ..common._json import loads
 from ..common.types import ApiModel as _BaseModel
 
+Stream = _result.Stream
+AsyncStream = _result.AsyncStream
 HttpOptions = _common.HttpOptions
+ApiError = _common.ApiError
+StreamError = _common.StreamError
+ResponseLimitError = _common.ResponseLimitError
 HttpOptionsInput = _common.HttpOptionsInput
 HttpOptionsParam = _common.HttpOptionsParam
 HttpRetryOptionsParam = _common.HttpRetryOptionsParam
@@ -541,6 +547,7 @@ class ResponseInputItemParam(TypedDict, total=False):
 
 
 class ResponseOutputItem(_BaseModel):
+    _partial: bool = PrivateAttr(default=False)
     type: str
     id: str | None = None
     status: str | None = None
@@ -571,13 +578,14 @@ class ResponseOutputItem(_BaseModel):
         """Decode a function call on demand, keeping the original JSON for replay."""
         if (
             self.type != "function_call"
+            or self._partial
             or self.arguments is None
             or self.status not in (None, "completed")
         ):
             return None
         if isinstance(self.arguments, dict):
             return deepcopy(self.arguments)
-        args = json.loads(self.arguments)
+        args = loads(self.arguments)
         if not isinstance(args, dict):
             raise TypeError("Function arguments must be a JSON object.")
         return args
@@ -591,7 +599,7 @@ class ResponseOutputItem(_BaseModel):
         """
         if self.type not in _TOOL_CALLS or not self.call_id:
             raise ValueError("Expected a function or custom tool call with a call_id.")
-        if self.status not in (None, "completed"):
+        if self._partial or self.status not in (None, "completed"):
             raise ValueError("Wait for the completed tool call before replying.")
         if isinstance(output, dict):
             output = json.dumps(output, ensure_ascii=False, allow_nan=False)
@@ -707,6 +715,17 @@ class Response(_APIResponse):
     prompt_cache_diagnostics: dict[str, Any] | None = None
     usage: ResponseUsage | None = None
     _text_format: _OutputFormat = PrivateAttr(default=None)
+    _audio_bytes: bytes | None = PrivateAttr(default=None)
+    _audio_transcript: str | None = PrivateAttr(default=None)
+
+    @property
+    def audio_bytes(self) -> bytes | None:
+        """Decoded response.audio deltas, separate from replayable output items."""
+        return self._audio_bytes
+
+    @property
+    def audio_transcript(self) -> str | None:
+        return self._audio_transcript
 
     def next_input(
         self,
@@ -797,9 +816,10 @@ class Response(_APIResponse):
             )
             if not text:
                 return None
+            data = loads(text)
             if isinstance(fmt, type):
                 return fmt.model_validate_json(text)
-            return json.loads(text)
+            return data
         return None
 
     @property
@@ -825,6 +845,7 @@ class ResponseStreamEvent(_APIResponse):
 
     type: str
     sequence_number: int | None = None
+    response_id: str | None = None
     response: Response | None = None
     # response.output_item.added may carry partial encrypted_content. For
     # replay use the reasoning item from response.output_item.done or the
@@ -835,6 +856,14 @@ class ResponseStreamEvent(_APIResponse):
     output_index: int | None = None
     content_index: int | None = None
     summary_index: int | None = None
+    annotation_index: int | None = None
+    command_index: int | None = None
+    command: str | None = None
+    annotation: dict[str, Any] | None = None
+    logprobs: list[dict[str, Any]] | None = None
+    call_id: str | None = None
+    name: str | None = None
+    usage: ResponseUsage | None = None
     part: ResponseContentPart | None = None
     delta: str | dict[str, Any] | None = None
     text: str | None = None
@@ -861,6 +890,10 @@ class ChatCompletionToolCall(_BaseModel):
 class _ChatContent(_BaseModel):
     content: str | None = None
     refusal: str | None = None
+    # Both spellings occur in the Chat protocol adapters used by sub2api.
+    reasoning_content: str | None = None
+    reasoning: str | None = None
+    annotations: list[dict[str, Any]] | None = None
     audio: dict[str, Any] | None = None
     function_call: ChatCompletionFunction | None = None
     tool_calls: list[ChatCompletionToolCall] | None = None
@@ -872,7 +905,6 @@ class ChatCompletionDelta(_ChatContent):
 
 class ChatCompletionMessage(_ChatContent):
     role: str
-    annotations: list[dict[str, Any]] | None = None
 
     def to_input(self) -> dict[str, Any]:
         """Return an editable request message. Prior audio is referenced by ID."""
@@ -929,6 +961,7 @@ class _ChatResult(_APIResponse):
     service_tier: str | None = None
     system_fingerprint: str | None = None
     usage: CompletionUsage | None = None
+    moderation: dict[str, Any] | None = None
 
 
 class ChatCompletion(_ChatResult):

@@ -11,10 +11,15 @@ from typing import Any, TypedDict
 from pydantic import Field, PrivateAttr
 from pydantic.alias_generators import to_camel
 
-from ..common import types as _common
+from ..common import _result, types as _common
 from ..common.types import CamelCaseModel as _BaseModel
 
+Stream = _result.Stream
+AsyncStream = _result.AsyncStream
 HttpOptions = _common.HttpOptions
+ApiError = _common.ApiError
+StreamError = _common.StreamError
+ResponseLimitError = _common.ResponseLimitError
 HttpOptionsInput = _common.HttpOptionsInput
 HttpOptionsParam = _common.HttpOptionsParam
 HttpResponse = _common.HttpResponse
@@ -656,6 +661,14 @@ class GenerateContentResponse(_BaseModel):
         if not isinstance(self.usage_metadata, GenerateContentResponseUsageMetadata):
             return None
         return self.usage_metadata.initial_prompt_token_count
+
+    @property
+    def _prompt_blocked(self) -> bool:
+        feedback = self.prompt_feedback
+        return feedback is not None and (
+            feedback.block_reason not in (None, "", "BLOCK_REASON_UNSPECIFIED")
+            or any(r.blocked for r in feedback.safety_ratings or ())
+        )
 
     @property
     def _first_candidate(self) -> Candidate | None:

@@ -1,13 +1,12 @@
 """Shared response construction and lifetime management for API clients."""
 
-import json
 from typing import Any, Generic, Literal, Self, TypeVar
 
-import httpx2
-
 from ._api_client import HttpClient
+from ._json import JsonBudget, loads
 from ._models import construct_model
-from .types import ApiModel, HttpOptionsInput, HttpResponse
+from ._result import preserve_error
+from .types import ApiError, ApiModel, HttpOptionsInput, HttpResponse, StreamError
 
 _ClientT = TypeVar("_ClientT", bound=HttpClient)
 _ModelT = TypeVar("_ModelT", bound=ApiModel)
@@ -39,18 +38,28 @@ class _BaseClient(Generic[_ClientT]):
             raise ValueError("Pass either api_client or api_key and http_options.")
         self._api_client = api_client
 
-    def _decode_json(self, response: HttpResponse) -> Any:
-        data = json.loads(response.body or "")
-        # A successful HTTP stream may subsequently report an API error.
-        if (
-            response._stream_request is not None
-            and isinstance(data, dict)
-            and data.get("error") is not None
+    def _decode_json(self, response: HttpResponse, budget: JsonBudget | None = None) -> dict[str, Any]:
+        error_event = response.event in ("error", "response.error")
+        prefix = self._api_client_type._stream_error_prefix
+        if response.event is None:
+            prefix = prefix.replace("stream error", "error")
+        try:
+            data = loads(response.body or "", budget)
+        except ValueError as exc:
+            if error_event or response.event == "response.failed":
+                raise ApiError(prefix, response, response.body) from exc
+            raise
+        if error_event or isinstance(data, dict) and (
+            data.get("type") in ("error", "response.error")
+            or (data.get("error") is not None and not (
+                response.event is None and data.get("object") == "response"
+                and data.get("status") == "failed" and isinstance(data.get("id"), str)
+                and data["id"]
+            ))
         ):
-            raise httpx2.RequestError(
-                f"{self._api_client_type._stream_error_prefix}: {data['error']}",
-                request=response._stream_request,
-            )
+            raise ApiError(prefix, response, data)
+        if not isinstance(data, dict):
+            raise StreamError("Expected a JSON object from the API.")
         return data
 
     def _process_response_data(self, model: type[_ModelT], data: Any) -> _ModelT:
@@ -70,7 +79,8 @@ class SyncClient(_BaseClient[_ClientT]):
         return self
 
     def __exit__(self, *exc_info: object) -> None:
-        self.close()
+        with preserve_error(exc_info[1]):
+            self.close()
 
 
 class AsyncClient(_BaseClient[_ClientT]):
@@ -84,4 +94,5 @@ class AsyncClient(_BaseClient[_ClientT]):
         return self
 
     async def __aexit__(self, *exc_info: object) -> None:
-        await self.aclose()
+        with preserve_error(exc_info[1]):
+            await self.aclose()

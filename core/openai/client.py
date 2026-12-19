@@ -1,16 +1,22 @@
 """Public synchronous and asynchronous OpenAI clients."""
 
 from collections.abc import AsyncGenerator, Generator
-from contextlib import aclosing, closing
-from typing import Literal, TypeVar, Unpack, overload
+from typing import Any, Literal, Protocol, TypeVar, Unpack, overload
 
 from pydantic import TypeAdapter
 
 from ..common import _client
+from ..common._api_client import _PostOptions
+from ..common._json import JsonBudget
+from ..common._result import Result, aclose_stream, close_stream
 from . import _requests, types
 from ._api_client import BaseApiClient
+from ._chat import ChatState
+from ._responses import ResponseState
 
 _ResponseT = TypeVar("_ResponseT", bound=types.Model | types._APIResponse)
+_EventT_co = TypeVar("_EventT_co", bound=types._APIResponse, covariant=True)
+_FinalT_co = TypeVar("_FinalT_co", bound=types._APIResponse, covariant=True)
 # The server can return a standard list even when client_version is set.
 _LIST_RESPONSE: TypeAdapter[types.ListModelsResponse] = TypeAdapter(
     types.ListModelsResponse
@@ -49,7 +55,7 @@ def _decode_models(
         result = client._process_response_data(types.CodexModelsResponse, data)
     else:
         result = client._process_response_data(types.OpenAIModelsResponse, data)
-    result.http_response = types.HttpResponse(headers=response.headers)
+    result.http_response = response.metadata()
     client._api_client._verify_response(result)
     return result
 
@@ -63,15 +69,61 @@ def _decode_response(
     data = client._decode_json(response)
     result = client._process_response_data(result_type, data)
     if isinstance(result, types._APIResponse):
-        result.http_response = types.HttpResponse(headers=response.headers)
-    if text_format is not None:
-        output = (
-            result.response if isinstance(result, types.ResponseStreamEvent) else result
-        )
-        if isinstance(output, types.Response):
-            output._text_format = text_format
+        result.http_response = response.metadata()
+    if isinstance(result, types.Response):
+        result._text_format = text_format
     client._api_client._verify_response(result)
     return result
+
+
+class _State(Protocol[_EventT_co, _FinalT_co]):
+    budget: JsonBudget
+    def add(self, data: dict[str, Any]) -> _EventT_co: ...
+    def finish(self, done: bool) -> _FinalT_co: ...
+
+
+def _decode_event(
+    client: _client._BaseClient[BaseApiClient],
+    response: types.HttpResponse,
+    state: _State[_EventT_co, _FinalT_co],
+    text_format: types._OutputFormat,
+) -> _EventT_co | None:
+    if response.event == "message" and response.body == "[DONE]":
+        return None
+    data = client._decode_json(response, state.budget)
+    if response.event is None:
+        if data.get("type") == "response.failed" or data.get("error") is not None:
+            raise types.ApiError("OpenAI error", response, data)
+        raise types.StreamError("Expected OpenAI SSE, received a JSON document.")
+    if response.event != "message" and response.event != data.get("type"):
+        raise types.StreamError("OpenAI SSE event name disagrees with the JSON type.")
+    try:
+        event = state.add(data)
+    except ValueError as exc:
+        # A gateway can emit a synthetic failure even after streaming an
+        # upstream response with a different ID. Never disguise it as EOF.
+        if data.get("type") == "response.failed":
+            raise types.ApiError("OpenAI stream error", response, data) from exc
+        raise
+    event.http_response = response.metadata()
+    if isinstance(event, types.ResponseStreamEvent) and event.response is not None:
+        event.response._text_format = text_format
+    client._api_client._verify_response(event)
+    return event
+
+
+def _finish(
+    state: _State[_EventT_co, _FinalT_co],
+    last: types.HttpResponse | None,
+    done: bool,
+    text_format: types._OutputFormat,
+) -> _FinalT_co:
+    final = state.finish(done)
+    if last is not None:
+        final.http_response = last.metadata()
+    if isinstance(final, types.Response):
+        final._text_format = text_format
+    return final
 
 
 class Client(_client.SyncClient[BaseApiClient]):
@@ -134,7 +186,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         model: str,
         stream: Literal[True],
         **params: Unpack[_ResponseOptions],
-    ) -> Generator[types.ResponseStreamEvent, None, None]: ...
+    ) -> types.Stream[types.ResponseStreamEvent, types.Response]: ...
 
     def create_response(
         self,
@@ -147,13 +199,15 @@ class Client(_client.SyncClient[BaseApiClient]):
         stream: bool = False,
         http_options: types.HttpOptionsInput | None = None,
         **params: Unpack[types.ResponseCreateParams],
-    ) -> types.Response | Generator[types.ResponseStreamEvent, None, None]:
+    ) -> types.Response | types.Stream[types.ResponseStreamEvent, types.Response]:
         """Create a response or stream named Responses API events.
 
         Input accepts messages, bare multimodal parts and prior output items.
         Python tools are declared only. Use call.to_tool_output() and
         response.next_input() to continue, using the final response for streams.
         A Pydantic model in text["format"] enables typed output_parsed.
+        Stream.get_final_response() drains and returns the terminal response,
+        including failed or incomplete statuses. Use a context for early exit.
         """
         body = _requests.prepare_response(
             model,
@@ -168,7 +222,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         text_format = _output_format(text)
         if stream:
             return self._stream(
-                path, body, http_options, types.ResponseStreamEvent, text_format
+                path, body, http_options, ResponseState(self._strict_response_validation), text_format
             )
         response = self._api_client.request("post", path, body, http_options)
         return _decode_response(self, response, types.Response, text_format)
@@ -193,7 +247,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         stream: Literal[True],
         http_options: types.HttpOptionsInput | None = None,
         **params: Unpack[types.ChatCompletionCreateParams],
-    ) -> Generator[types.ChatCompletionChunk, None, None]: ...
+    ) -> types.Stream[types.ChatCompletionChunk, types.ChatCompletion]: ...
 
     def create_chat_completion(
         self,
@@ -203,17 +257,19 @@ class Client(_client.SyncClient[BaseApiClient]):
         stream: bool = False,
         http_options: types.HttpOptionsInput | None = None,
         **params: Unpack[types.ChatCompletionCreateParams],
-    ) -> types.ChatCompletion | Generator[types.ChatCompletionChunk, None, None]:
+    ) -> types.ChatCompletion | types.Stream[types.ChatCompletionChunk, types.ChatCompletion]:
         """Create a chat completion or stream incremental choice deltas.
 
         A previous choice.message can be passed alongside message dictionaries.
+        Stream.get_final_response() consumes the stream through [DONE].
         """
         body = _requests.prepare_create_chat_completion(
             model, messages, params, stream=stream
         )
         path = "chat/completions"
         if stream:
-            return self._stream(path, body, http_options, types.ChatCompletionChunk)
+            body, options = self._api_client.prepare_post(body, http_options)
+            return self._stream(path, body, options, ChatState(body))
         response = self._api_client.request("post", path, body, http_options)
         return _decode_response(self, response, types.ChatCompletion)
 
@@ -221,18 +277,27 @@ class Client(_client.SyncClient[BaseApiClient]):
         self,
         path: str,
         body: dict[str, object],
-        http_options: types.HttpOptionsInput | None,
-        event_type: type[_ResponseT],
+        http_options: types.HttpOptionsInput | _PostOptions | None,
+        state: _State[_EventT_co, _FinalT_co],
         text_format: types._OutputFormat = None,
-    ) -> Generator[_ResponseT, None, None]:
-        responses = self._api_client.request_streamed("post", path, body, http_options)
-        with closing(responses):
-            for response in responses:
-                if not response.body:
-                    continue
-                if response.body.strip() == "[DONE]":
-                    return
-                yield _decode_response(self, response, event_type, text_format)
+    ) -> types.Stream[_EventT_co, _FinalT_co]:
+        def events(result: Result[_FinalT_co]) -> Generator[_EventT_co, None, None]:
+            responses = self._api_client.request_streamed(
+                "post", path, body, http_options
+            )
+            last = None
+            done = False
+            with close_stream(responses):
+                for response in responses:
+                    event = _decode_event(self, response, state, text_format)
+                    if event is None:
+                        done = True
+                        break
+                    last = response
+                    yield event
+            result.value = _finish(state, last, done, text_format)
+
+        return types.Stream(events)
 
 
 class AsyncClient(_client.AsyncClient[BaseApiClient]):
@@ -297,7 +362,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         model: str,
         stream: Literal[True],
         **params: Unpack[_ResponseOptions],
-    ) -> AsyncGenerator[types.ResponseStreamEvent, None]: ...
+    ) -> types.AsyncStream[types.ResponseStreamEvent, types.Response]: ...
 
     async def create_response(
         self,
@@ -310,13 +375,15 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         stream: bool = False,
         http_options: types.HttpOptionsInput | None = None,
         **params: Unpack[types.ResponseCreateParams],
-    ) -> types.Response | AsyncGenerator[types.ResponseStreamEvent, None]:
+    ) -> types.Response | types.AsyncStream[types.ResponseStreamEvent, types.Response]:
         """Create a response or stream named Responses API events.
 
         Input accepts messages, bare multimodal parts and prior output items.
         Python tools are declared only. Use call.to_tool_output() and
         response.next_input() to continue, using the final response for streams.
         A Pydantic model in text["format"] enables typed output_parsed.
+        Stream.get_final_response() drains and returns the terminal response,
+        including failed or incomplete statuses. Use a context for early exit.
         """
         body = _requests.prepare_response(
             model,
@@ -331,7 +398,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         text_format = _output_format(text)
         if stream:
             return self._stream(
-                path, body, http_options, types.ResponseStreamEvent, text_format
+                path, body, http_options, ResponseState(self._strict_response_validation), text_format
             )
         response = await self._api_client.async_request(
             "post", path, body, http_options
@@ -358,7 +425,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         stream: Literal[True],
         http_options: types.HttpOptionsInput | None = None,
         **params: Unpack[types.ChatCompletionCreateParams],
-    ) -> AsyncGenerator[types.ChatCompletionChunk, None]: ...
+    ) -> types.AsyncStream[types.ChatCompletionChunk, types.ChatCompletion]: ...
 
     async def create_chat_completion(
         self,
@@ -368,37 +435,46 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         stream: bool = False,
         http_options: types.HttpOptionsInput | None = None,
         **params: Unpack[types.ChatCompletionCreateParams],
-    ) -> types.ChatCompletion | AsyncGenerator[types.ChatCompletionChunk, None]:
+    ) -> types.ChatCompletion | types.AsyncStream[types.ChatCompletionChunk, types.ChatCompletion]:
         """Create a chat completion or stream incremental choice deltas.
 
         A previous choice.message can be passed alongside message dictionaries.
+        Stream.get_final_response() consumes the stream through [DONE].
         """
         body = _requests.prepare_create_chat_completion(
             model, messages, params, stream=stream
         )
         path = "chat/completions"
         if stream:
-            return self._stream(path, body, http_options, types.ChatCompletionChunk)
+            body, options = self._api_client.prepare_post(body, http_options)
+            return self._stream(path, body, options, ChatState(body))
         response = await self._api_client.async_request(
             "post", path, body, http_options
         )
         return _decode_response(self, response, types.ChatCompletion)
 
-    async def _stream(
+    def _stream(
         self,
         path: str,
         body: dict[str, object],
-        http_options: types.HttpOptionsInput | None,
-        event_type: type[_ResponseT],
+        http_options: types.HttpOptionsInput | _PostOptions | None,
+        state: _State[_EventT_co, _FinalT_co],
         text_format: types._OutputFormat = None,
-    ) -> AsyncGenerator[_ResponseT, None]:
-        responses = await self._api_client.async_request_streamed(
-            "post", path, body, http_options
-        )
-        async with aclosing(responses):
-            async for response in responses:
-                if not response.body:
-                    continue
-                if response.body.strip() == "[DONE]":
-                    return
-                yield _decode_response(self, response, event_type, text_format)
+    ) -> types.AsyncStream[_EventT_co, _FinalT_co]:
+        async def events(result: Result[_FinalT_co]) -> AsyncGenerator[_EventT_co, None]:
+            responses = await self._api_client.async_request_streamed(
+                "post", path, body, http_options
+            )
+            last = None
+            done = False
+            async with aclose_stream(responses):
+                async for response in responses:
+                    event = _decode_event(self, response, state, text_format)
+                    if event is None:
+                        done = True
+                        break
+                    last = response
+                    yield event
+            result.value = _finish(state, last, done, text_format)
+
+        return types.AsyncStream(events)

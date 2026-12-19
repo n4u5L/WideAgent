@@ -1,8 +1,6 @@
 """Public synchronous and asynchronous Gemini clients."""
 
-import json
 from collections.abc import AsyncGenerator, Generator
-from contextlib import aclosing, closing
 from enum import EnumMeta
 from functools import partial
 from typing import Any, Literal, NamedTuple, TypeVar, Unpack, overload
@@ -11,6 +9,9 @@ import httpx2
 from pydantic import TypeAdapter
 
 from ..common import _client
+from ..common._api_client import _PostOptions
+from ..common._json import loads
+from ..common._result import Result, aclose_stream, close_stream
 from . import _continuation, _function_calling, _requests, types
 from ._api_client import BaseApiClient
 from .pagers import AsyncPager, Pager
@@ -42,7 +43,7 @@ class _CreateOptions(types.GenerateContentParams, total=False):
 class _Generation(NamedTuple):
     path: str
     body: dict[str, Any]
-    http_options: types.HttpOptionsInput | None
+    http_options: _PostOptions
     schema: Any
     limit: int
     functions: _function_calling._FunctionMap
@@ -50,6 +51,7 @@ class _Generation(NamedTuple):
 
 
 def _prepare_generation(
+    client: BaseApiClient,
     model: str,
     contents: _Contents,
     params: types.GenerateContentParams,
@@ -97,27 +99,14 @@ def _prepare_generation(
         response_json_schema=response_json_schema,
     )
     schema = response_schema if response_schema is not None else response_json_schema
-    if functions and limit > 1 and not should_return_http_response:
-        http_options = _tool_http_options(http_options, body["tools"])
+    merged, post_options = client.prepare_post(body, http_options)
+    if functions and limit > 1 and not should_return_http_response and merged.get("tools") != body["tools"]:
+        raise ValueError("extra_body cannot replace tools during automatic calling.")
+    if "continuation_token" in merged:
+        merged["continuationToken"] = merged.pop("continuation_token")
     return _Generation(
-        path, body, http_options, schema, limit, functions, include_history
+        path, merged, post_options, schema, limit, functions, include_history
     )
-
-
-def _tool_http_options(
-    http_options: types.HttpOptionsInput | None, tools: object
-) -> types.HttpOptions | None:
-    """Keep the remote declarations consistent with locally registered functions."""
-    if http_options is None:
-        return None
-    options = types.HttpOptions.model_validate(http_options)
-    if options.extra_body:
-        for key, value in options.extra_body.items():
-            if key.replace("_", "").lower() == "tools" and value != tools:
-                raise ValueError(
-                    "extra_body cannot replace tools during automatic calling."
-                )
-    return options
 
 
 def _model_data(data: Any) -> Any:
@@ -151,12 +140,13 @@ def _decode_response(
     client: _client._BaseClient[BaseApiClient],
     response: types.HttpResponse,
     result_type: type[_ResponseT],
-    schema: Any = None,
     should_return_http_response: bool = False,
 ) -> _ResponseT:
-    """Verify the final result, including structured output or the raw response."""
+    """Validate control fields before a response can drive continuation or tools."""
     if should_return_http_response:
-        result = client._process_response_data(result_type, {"http_response": response})
+        raw = response.metadata()
+        raw.body = response.body
+        result = client._process_response_data(result_type, {"http_response": raw})
     else:
         data = client._decode_json(response)
         if result_type is types.Model:
@@ -172,56 +162,78 @@ def _decode_response(
                 types.ListModelsResponse,
             ),
         ):
-            result.http_response = types.HttpResponse(headers=response.headers)
-        if isinstance(result, types.GenerateContentResponse):
-            result.parsed = _parse_structured_output(result, schema)
+            result.http_response = response.metadata()
     client._api_client._verify_response(result)
     return result
 
 
-def _decode_generation(
+def _observe(
     client: _client._BaseClient[BaseApiClient],
     response: types.HttpResponse,
-    previous: _Response | None,
-    schema: Any,
-    raw: bool,
-    automatic_continuation: bool,
-) -> tuple[_Response, str | bytes | None]:
-    """Read the checkpoint from this response and parse the combined answer once."""
-    part = _decode_response(
-        client, response, _Response, should_return_http_response=raw
-    )
-    token = _continuation.next_token(part) if automatic_continuation else None
-    result = part if previous is None else _continuation.merge_responses(previous, part)
-    if not token:
-        result.parsed = _parse_structured_output(result, schema)
-    return result, token
+    state: _continuation.Generation,
+) -> _Response:
+    body = response.body or ""
+    data = client._decode_json(response, state.budget)
+    if response.event not in (None, "message"):
+        raise types.StreamError("Unexpected Gemini generation event.")
+    state.check_size(data, len(body.encode("utf-8")))
+    # Strict JSON mode also accepts wire timestamps (modelStatus.retirementTime).
+    # The first pass protects the envelope and bounds typed model creation.
+    del data
+    chunk = _Response.model_validate_json(body, strict=True, context="api_response")
+    if not chunk.model_fields_set.intersection({
+        "candidates", "usage_metadata", "prompt_feedback", "model_version",
+        "response_id", "model_status",
+    }):
+        raise types.StreamError("Unexpected Gemini generation event.")
+    chunk.parsed = None
+    chunk.automatic_function_calling_history = None
+    chunk.http_response = response.metadata()
+    client._api_client._verify_response(chunk)
+    return state.observe(chunk)
 
 
-def _parse_structured_output(
-    response: types.GenerateContentResponse, schema: Any
-) -> Any:
-    if schema is None:
+def _parse_structured_output(response: _Response, schema: Any) -> Any:
+    candidate = response._first_candidate
+    if (
+        schema is None or candidate is None or candidate.finish_reason != "STOP"
+        or response._prompt_blocked
+        or any(part.function_call is not None for part in response._valid_parts())
+    ):
         return None
-
     text = response.text
     if text is None:
         return None
-    try:
-        if isinstance(schema, dict):
-            return json.loads(text)
-        if isinstance(schema, EnumMeta):
-            # text/x.enum can return a bare value instead of JSON.
-            try:
-                return schema(text)
-            except ValueError:
-                pass
-        if isinstance(schema, TypeAdapter):
-            return schema.validate_json(text)
-        return TypeAdapter(schema).validate_json(text)
-    except ValueError:
-        # Truncated or schema-incompatible output is still available as text.
+    if isinstance(schema, EnumMeta):
+        # text/x.enum can return a bare value instead of JSON.
+        try:
+            return schema(text)
+        except ValueError:
+            pass
+    data = loads(text)
+    if isinstance(schema, dict):
+        return data
+    if isinstance(schema, TypeAdapter):
+        return schema.validate_json(text)
+    return schema(data)
+
+
+def _model_turn(
+    response: _Response, request: _Generation, remaining: int
+) -> types.Content | None:
+    """Only one unblocked, complete candidate can authorize a batch of calls."""
+    if (
+        not remaining or not request.functions or len(response.candidates or ()) != 1
+        or response._prompt_blocked
+    ):
         return None
+    candidate = response._first_candidate
+    if candidate is None or candidate.finish_reason != "STOP":
+        return None
+    if any(rating.blocked for rating in candidate.safety_ratings or ()):
+        return None
+    content = candidate.content
+    return content if content and content.role in (None, "model") else None
 
 
 class Client(_client.SyncClient[BaseApiClient]):
@@ -288,7 +300,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         contents: _Contents,
         stream: Literal[True],
         **params: Unpack[_CreateOptions],
-    ) -> Generator[_Response, None, None]: ...
+    ) -> types.Stream[_Response, _Response]: ...
 
     def create(
         self,
@@ -307,16 +319,18 @@ class Client(_client.SyncClient[BaseApiClient]):
         http_options: types.HttpOptionsInput | None = None,
         stream: bool = False,
         **params: Unpack[types.GenerateContentParams],
-    ) -> _Response | Generator[_Response, None, None]:
+    ) -> _Response | types.Stream[_Response, _Response]:
         """Generate content with optional automatic continuation and Python tools.
 
         Pass top-level fields as keywords and use generation_config for sampling
         and output settings. Pass candidate.content back intact to retain signatures.
         Automatic calls wait for STOP and complete arguments. Fragmented calls
         are returned for manual handling. Set automatic_function_calling.disable
-        to handle all calls manually.
+        to handle all calls manually. For a stream, use a context manager
+        for early exit and get_final_response() for the assembled answer.
         """
         request = _prepare_generation(
+            self._api_client,
             model,
             contents,
             params,
@@ -333,46 +347,37 @@ class Client(_client.SyncClient[BaseApiClient]):
             allow_async=False,
         )
         if stream:
-            return self._create_stream(request, automatic_continuation)
+            return types.Stream(
+                lambda result: self._create_stream(request, automatic_continuation, result)
+            )
 
         body = request.body
         history: list[types.Content] = []
-        for remaining in reversed(range(request.limit)):
-            result: _Response | None = None
-            token = None
+        remaining = request.limit
+        while True:
+            remaining -= 1
+            state = _continuation.Generation(automatic_continuation, body)
             while True:
                 response = self._api_client.request(
-                    "post",
-                    request.path,
-                    _requests.resume(body, token),
-                    request.http_options,
+                    "post", request.path, _requests.resume(body, state.start_hop()), request.http_options
                 )
-                result, token = _decode_generation(
-                    self,
-                    response,
-                    result,
-                    request.schema,
-                    should_return_http_response,
-                    automatic_continuation,
-                )
-                if not token:
+                if should_return_http_response:
+                    return _decode_response(self, response, _Response, True)
+                _observe(self, response, state)
+                if not state.end_hop():
                     break
-            # Leave the final tool call for the caller when no round remains.
-            candidate = result._first_candidate
-            if not remaining or not request.functions or candidate is None:
-                break
-            model_turn = candidate.content
-            if not isinstance(model_turn, types.Content):
+            result = state.result
+            model_turn = _model_turn(result, request, remaining)
+            if model_turn is None:
                 break
             replies = _function_calling.response_parts(
-                [model_turn], candidate.finish_reason, request.functions
+                model_turn, request.functions
             )
             if not replies:
                 break
-            history, body = _requests.function_followup(
-                body, history, [model_turn], replies
-            )
+            history, body = _requests.function_followup(body, history, model_turn, replies)
 
+        result.parsed = _parse_structured_output(result, request.schema)
         if request.include_history:
             result.automatic_function_calling_history = history
         return result
@@ -381,76 +386,49 @@ class Client(_client.SyncClient[BaseApiClient]):
         self,
         request: _Generation,
         automatic_continuation: bool,
+        final: Result[_Response],
     ) -> Generator[_Response, None, None]:
         body = request.body
         history: list[types.Content] = []
-        for remaining in reversed(range(request.limit)):
-            model_output: list[types.Content] = []
-            finish_reason = None
-            stream = self._stream_turn(
-                request.path,
-                body,
-                request.http_options,
-                request.schema,
-                automatic_continuation,
-            )
-            with closing(stream):
-                for chunk in stream:
-                    model_turn = chunk._first_content
-                    if remaining and request.functions and model_turn is not None:
-                        model_output.append(model_turn.model_copy(deep=True))
-                    candidate = chunk._first_candidate
-                    if candidate and candidate.finish_reason:
-                        finish_reason = candidate.finish_reason
-                    if request.include_history and history:
-                        chunk = chunk.model_copy(
-                            update={"automatic_function_calling_history": history}
-                        )
-                    yield chunk
-            # A later chunk may carry a signature, an error or a continuation.
+        remaining = request.limit
+        while True:
+            remaining -= 1
+            state = _continuation.Generation(automatic_continuation, body)
+            visible_history = [item.model_copy(deep=True) for item in history] if request.include_history else []
+            while True:
+                token = state.start_hop()
+                error = None
+                try:
+                    responses = self._api_client.request_streamed(
+                        "post", request.path, _requests.resume(body, token), request.http_options,
+                        params={"alt": "sse"},
+                    )
+                    with close_stream(responses):
+                        for response in responses:
+                            chunk = _observe(self, response, state)
+                            if visible_history:
+                                chunk.automatic_function_calling_history = visible_history
+                            yield chunk
+                except (httpx2.ReadError, httpx2.ReadTimeout, httpx2.RemoteProtocolError) as exc:
+                    error = exc
+                if not state.end_hop(error):
+                    break
+
+            result = state.result
+            model_turn = _model_turn(result, request, remaining)
+            if model_turn is None:
+                break
             replies = _function_calling.response_parts(
-                model_output, finish_reason, request.functions
+                model_turn, request.functions
             )
             if not replies:
-                return
-            history, body = _requests.function_followup(
-                body, history, model_output, replies
-            )
+                break
+            history, body = _requests.function_followup(body, history, model_turn, replies)
 
-    def _stream_turn(
-        self,
-        path: str,
-        body: dict[str, Any],
-        http_options: types.HttpOptionsInput | None,
-        schema: Any,
-        automatic_continuation: bool,
-    ) -> Generator[_Response, None, None]:
-        state = _continuation.StreamContinuation(automatic_continuation)
-        while True:
-            token = state.start_hop()
-            error = None
-            try:
-                responses = self._api_client.request_streamed(
-                    "post",
-                    path,
-                    _requests.resume(body, token),
-                    http_options,
-                    params={"alt": "sse"},
-                )
-                try:
-                    for response in responses:
-                        if not response.body:
-                            continue
-                        yield state.observe(
-                            _decode_response(self, response, _Response, schema)
-                        )
-                finally:
-                    if close := getattr(responses, "close", None):
-                        close()
-            except httpx2.HTTPError as exc:
-                error = exc
-            if not state.end_hop(error):
-                return
+        result.parsed = _parse_structured_output(result, request.schema)
+        if request.include_history:
+            result.automatic_function_calling_history = history
+        final.value = result
 
 
 class AsyncClient(_client.AsyncClient[BaseApiClient]):
@@ -521,7 +499,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         contents: _Contents,
         stream: Literal[True],
         **params: Unpack[_CreateOptions],
-    ) -> AsyncGenerator[_Response, None]: ...
+    ) -> types.AsyncStream[_Response, _Response]: ...
 
     async def create(
         self,
@@ -540,16 +518,18 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         http_options: types.HttpOptionsInput | None = None,
         stream: bool = False,
         **params: Unpack[types.GenerateContentParams],
-    ) -> _Response | AsyncGenerator[_Response, None]:
+    ) -> _Response | types.AsyncStream[_Response, _Response]:
         """Generate content with optional automatic continuation and Python tools.
 
         Pass top-level fields as keywords and use generation_config for sampling
         and output settings. Pass candidate.content back intact to retain signatures.
         Automatic calls wait for STOP and complete arguments. Fragmented calls
         are returned for manual handling. Set automatic_function_calling.disable
-        to handle all calls manually.
+        to handle all calls manually. For a stream, use a context manager
+        for early exit and get_final_response() for the assembled answer.
         """
         request = _prepare_generation(
+            self._api_client,
             model,
             contents,
             params,
@@ -566,46 +546,37 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
             allow_async=True,
         )
         if stream:
-            return self._create_stream(request, automatic_continuation)
+            return types.AsyncStream(
+                lambda result: self._create_stream(request, automatic_continuation, result)
+            )
 
         body = request.body
         history: list[types.Content] = []
-        for remaining in reversed(range(request.limit)):
-            result: _Response | None = None
-            token = None
+        remaining = request.limit
+        while True:
+            remaining -= 1
+            state = _continuation.Generation(automatic_continuation, body)
             while True:
                 response = await self._api_client.async_request(
-                    "post",
-                    request.path,
-                    _requests.resume(body, token),
-                    request.http_options,
+                    "post", request.path, _requests.resume(body, state.start_hop()), request.http_options
                 )
-                result, token = _decode_generation(
-                    self,
-                    response,
-                    result,
-                    request.schema,
-                    should_return_http_response,
-                    automatic_continuation,
-                )
-                if not token:
+                if should_return_http_response:
+                    return _decode_response(self, response, _Response, True)
+                _observe(self, response, state)
+                if not state.end_hop():
                     break
-            # Leave the final tool call for the caller when no round remains.
-            candidate = result._first_candidate
-            if not remaining or not request.functions or candidate is None:
-                break
-            model_turn = candidate.content
-            if not isinstance(model_turn, types.Content):
+            result = state.result
+            model_turn = _model_turn(result, request, remaining)
+            if model_turn is None:
                 break
             replies = await _function_calling.response_parts_async(
-                [model_turn], candidate.finish_reason, request.functions
+                model_turn, request.functions
             )
             if not replies:
                 break
-            history, body = _requests.function_followup(
-                body, history, [model_turn], replies
-            )
+            history, body = _requests.function_followup(body, history, model_turn, replies)
 
+        result.parsed = _parse_structured_output(result, request.schema)
         if request.include_history:
             result.automatic_function_calling_history = history
         return result
@@ -614,70 +585,46 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         self,
         request: _Generation,
         automatic_continuation: bool,
+        final: Result[_Response],
     ) -> AsyncGenerator[_Response, None]:
         body = request.body
         history: list[types.Content] = []
-        for remaining in reversed(range(request.limit)):
-            model_output: list[types.Content] = []
-            finish_reason = None
-            stream = self._stream_turn(
-                request.path,
-                body,
-                request.http_options,
-                request.schema,
-                automatic_continuation,
-            )
-            async with aclosing(stream):
-                async for chunk in stream:
-                    model_turn = chunk._first_content
-                    if remaining and request.functions and model_turn is not None:
-                        model_output.append(model_turn.model_copy(deep=True))
-                    candidate = chunk._first_candidate
-                    if candidate and candidate.finish_reason:
-                        finish_reason = candidate.finish_reason
-                    if request.include_history and history:
-                        chunk = chunk.model_copy(
-                            update={"automatic_function_calling_history": history}
-                        )
-                    yield chunk
-            # A later chunk may carry a signature, an error or a continuation.
+        remaining = request.limit
+        while True:
+            remaining -= 1
+            state = _continuation.Generation(automatic_continuation, body)
+            visible_history = [item.model_copy(deep=True) for item in history] if request.include_history else []
+            while True:
+                token = state.start_hop()
+                error = None
+                try:
+                    responses = await self._api_client.async_request_streamed(
+                        "post", request.path, _requests.resume(body, token), request.http_options,
+                        params={"alt": "sse"},
+                    )
+                    async with aclose_stream(responses):
+                        async for response in responses:
+                            chunk = _observe(self, response, state)
+                            if visible_history:
+                                chunk.automatic_function_calling_history = visible_history
+                            yield chunk
+                except (httpx2.ReadError, httpx2.ReadTimeout, httpx2.RemoteProtocolError) as exc:
+                    error = exc
+                if not state.end_hop(error):
+                    break
+
+            result = state.result
+            model_turn = _model_turn(result, request, remaining)
+            if model_turn is None:
+                break
             replies = await _function_calling.response_parts_async(
-                model_output, finish_reason, request.functions
+                model_turn, request.functions
             )
             if not replies:
-                return
-            history, body = _requests.function_followup(
-                body, history, model_output, replies
-            )
+                break
+            history, body = _requests.function_followup(body, history, model_turn, replies)
 
-    async def _stream_turn(
-        self,
-        path: str,
-        body: dict[str, Any],
-        http_options: types.HttpOptionsInput | None,
-        schema: Any,
-        automatic_continuation: bool,
-    ) -> AsyncGenerator[_Response, None]:
-        state = _continuation.StreamContinuation(automatic_continuation)
-        while True:
-            token = state.start_hop()
-            error = None
-            try:
-                responses = await self._api_client.async_request_streamed(
-                    "post",
-                    path,
-                    _requests.resume(body, token),
-                    http_options,
-                    params={"alt": "sse"},
-                )
-                async with aclosing(responses):
-                    async for response in responses:
-                        if not response.body:
-                            continue
-                        yield state.observe(
-                            _decode_response(self, response, _Response, schema)
-                        )
-            except httpx2.HTTPError as exc:
-                error = exc
-            if not state.end_hop(error):
-                return
+        result.parsed = _parse_structured_output(result, request.schema)
+        if request.include_history:
+            result.automatic_function_calling_history = history
+        final.value = result

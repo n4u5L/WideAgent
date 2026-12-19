@@ -27,6 +27,8 @@ def construct_model(model: type[_ModelT], data: dict[str, Any]) -> _ModelT:
         elif field.is_required():
             values[name] = None
 
+    if remaining.keys() & fields_set:
+        raise ValueError("Both the name and alias of a field were supplied.")
     # Never unpack server-supplied extra keys as model_construct arguments.
     result = model.model_construct(_fields_set=fields_set, **values)
     if remaining and result.model_extra is not None:

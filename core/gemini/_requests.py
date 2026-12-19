@@ -11,6 +11,7 @@ from pydantic.alias_generators import to_camel, to_snake
 
 from ..common._models import construct_model
 from . import types
+from ._function_calling import _FunctionMap
 
 _ParamsT = TypeVar("_ParamsT", bound=Mapping[str, Any])
 
@@ -175,7 +176,7 @@ def contents_body(value: types.ContentListUnion) -> list[dict[str, Any]]:
 def function_followup(
     body: dict[str, Any],
     history: list[types.Content],
-    model_output: list[types.Content],
+    model_output: types.Content,
     replies: list[types.Part],
 ) -> tuple[list[types.Content], dict[str, Any]]:
     """Start a new model turn with all calls followed by a single user reply."""
@@ -183,7 +184,7 @@ def function_followup(
         # Use the exact input already sent, even if the caller edited it meanwhile.
         history = [construct_model(types.Content, item) for item in body["contents"]]
     user_turn = types.Content(role="user", parts=replies)
-    additions = [*model_output, user_turn]
+    additions = [model_output, user_turn]
     history = [*history, *additions]
     updated = {**body, "contents": [*body["contents"], *contents_body(additions)]}
     # A tool reply starts a new turn, independent of the last checkpoint.
@@ -249,7 +250,7 @@ def _response_schema(value: Any) -> dict[str, Any]:
 
 
 def _tools(
-    tools: types.Tools, functions: Mapping[str, TypeAdapter[Any]]
+    tools: types.Tools, functions: _FunctionMap
 ) -> list[dict[str, Any]]:
     """Group function declarations in one tool and preserve other tool settings."""
     result = []
@@ -261,7 +262,8 @@ def _tools(
             if fields:
                 result.append(fields)
         elif inspect.isfunction(tool) or inspect.ismethod(tool):
-            adapter = functions.get(tool.__name__) or TypeAdapter(cast(Any, tool))
+            function = functions.get(tool.__name__)
+            adapter = function.adapter if function else TypeAdapter(cast(Any, tool))
             declaration = types.FunctionDeclarationParam(
                 name=tool.__name__,
                 description=inspect.getdoc(tool),
@@ -281,7 +283,7 @@ def prepare_create(
     *,
     system_instruction: types.ContentUnion | None,
     tools: types.Tools | None,
-    functions: Mapping[str, TypeAdapter[Any]],
+    functions: _FunctionMap,
     tool_config: types.ToolConfigParam | None,
     generation_config: types.GenerationConfig | None,
     response_schema: Any,

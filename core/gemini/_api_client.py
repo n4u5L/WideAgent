@@ -41,7 +41,7 @@ class BaseApiClient(HttpClient):
             # Routing metadata is separate from the JSON body.
             data = {k: v for k, v in data.items() if not k.startswith("_")}
         headers, body = super()._headers_and_body(method, data, options)
-        if timeout := options.timeout_seconds:
+        if options.timeout and (timeout := options.timeout_seconds):
             headers = _merge_headers(
                 {"X-Server-Timeout": str(math.ceil(timeout))}, headers
             )

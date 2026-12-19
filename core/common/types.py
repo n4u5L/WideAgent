@@ -1,6 +1,6 @@
 """Shared validation rules and HTTP types for API clients."""
 
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, Self, TypedDict
 
 import httpx2
 from pydantic import (
@@ -11,6 +11,7 @@ from pydantic import (
     PrivateAttr,
     field_serializer,
     field_validator,
+    model_validator,
 )
 from pydantic.alias_generators import to_camel
 
@@ -44,6 +45,14 @@ class CamelCaseModel(ApiModel):
         ser_json_bytes="base64",
         val_json_bytes="base64",
     )
+
+    @model_validator(mode="after")
+    def _check_aliases(self) -> Self:
+        # If both spellings are present Pydantic can keep the second as an
+        # extra, making attribute access disagree with the serialized data.
+        if self.model_extra and self.model_extra.keys() & type(self).model_fields.keys():
+            raise ValueError("Both the name and alias of a field were supplied.")
+        return self
 
 
 class HttpRetryOptions(CamelCaseModel):
@@ -133,6 +142,9 @@ class HttpOptions(CamelCaseModel):
 
     @property
     def timeout_seconds(self) -> float | None:
+        # A long generation can take many reads. Bound each wait, not the turn.
+        if self.timeout is None:
+            return 300
         return self.timeout / 1000 if self.timeout else None
 
     @field_validator("base_url")
@@ -197,12 +209,50 @@ HttpOptionsInput = HttpOptions | HttpOptionsParam
 
 
 class HttpResponse(CamelCaseModel):
-    """HTTP headers and optional response text."""
+    """One JSON document or dispatched SSE message, with its HTTP context."""
 
-    _stream_request: httpx2.Request | None = PrivateAttr(default=None)
+    _request: httpx2.Request | None = PrivateAttr(default=None)
+    status_code: int | None = None
     headers: dict[str, str] | None = Field(
         default=None, description="HTTP response headers."
     )
     body: str | None = Field(
         default=None, description="JSON text of the response or a single stream event."
     )
+    event: str | None = None  # None for a JSON document, "message" for unnamed SSE.
+    last_event_id: str | None = None
+    retry: int | None = None
+
+    def metadata(self) -> "HttpResponse":
+        """Do not retain the request (including credentials) or body in results."""
+        return HttpResponse(
+            status_code=self.status_code,
+            headers=self.headers,
+            event=self.event,
+            last_event_id=self.last_event_id,
+            retry=self.retry,
+        )
+
+
+class StreamError(ValueError):
+    """A protocol violation or an unfinished API stream."""
+
+
+class ResponseLimitError(ValueError):
+    """A response exceeded a local resource limit."""
+
+
+class ApiError(httpx2.RequestError):
+    """An error reported by the API inside a successful HTTP response."""
+
+    def __init__(self, prefix: str, response: HttpResponse, data: Any) -> None:
+        self.response = response
+        self.data = data
+        error = data
+        if isinstance(data, dict):
+            if data.get("type") == "response.failed" and isinstance(data.get("response"), dict):
+                error = data["response"]
+            error = error.get("error") or error
+        message = error.get("message") if isinstance(error, dict) else error
+        detail = message[:1024] if isinstance(message, str) else response.event
+        super().__init__(f"{prefix}: {detail or 'API error'}", request=response._request)

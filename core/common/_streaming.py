@@ -1,84 +1,136 @@
-"""Decode server-sent events without splitting UTF-8 or JSON across chunks."""
+"""Interpret UTF-8 server-sent events from one HTTP response."""
 
-from collections.abc import AsyncIterator, Iterator
+import re
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import aclosing, closing
 
 import httpx2
 
-from .types import HttpResponse
+from ._body import ResponseBody, is_json
+from .types import HttpResponse, ResponseLimitError
+
+# One logical line / one dispatch block, independent of transport chunk sizes.
+MAX_LINE_BYTES = 16 << 20
+MAX_EVENT_BYTES = 32 << 20
+MAX_EVENT_LINES = 65536
+MAX_EVENTS = 200000
+_EOL = re.compile(br"\r\n?|\n")
 
 
 class _SseLines:
-    """Split on CR, LF and CRLF without splitting Unicode separators in JSON."""
+    """CR and LF cannot occur inside a UTF-8 multibyte sequence."""
 
     def __init__(self) -> None:
         self.pending = bytearray()
         self.after_cr = False
 
-    def feed(self, chunk: bytes) -> Iterator[str]:
+    def _append(self, chunk: bytes, start: int, end: int) -> None:
+        if len(self.pending) + end - start > MAX_LINE_BYTES:
+            raise ResponseLimitError("SSE line is too long.")
+        self.pending.extend(memoryview(chunk)[start:end])
+
+    def feed(self, chunk: bytes) -> Iterator[bytearray]:
         if not chunk:
             return
-        if self.after_cr:
-            # The previous chunk's CR already ended the line.
-            chunk = chunk.removeprefix(b"\n")
+        start = 1 if self.after_cr and chunk.startswith(b"\n") else 0
         self.after_cr = chunk.endswith(b"\r")
-        for part in chunk.splitlines(keepends=True):
-            self.pending.extend(part.rstrip(b"\r\n"))
-            if part.endswith((b"\r", b"\n")):
-                yield self.pending.decode("utf-8", errors="replace")
-                self.pending.clear()
+        for end in _EOL.finditer(chunk, start):
+            self._append(chunk, start, end.start())
+            line, self.pending = self.pending, bytearray()
+            yield line
+            start = end.end()
+        self._append(chunk, start, len(chunk))
 
 
 class _SseEvents:
-    """Only a blank line dispatches data. EOF discards an unfinished event."""
+    """WHATWG §9.2.6. Only a blank line dispatches. EOF discards pending data."""
 
     def __init__(self) -> None:
         self.lines = _SseLines()
         self.first = True
         self.data: list[str] = []
+        self.event = ""
+        self.last_event_id = ""
+        self.retry: int | None = None
+        self.size = self.count = self.events = 0
 
-    def feed(self, chunk: bytes) -> Iterator[str]:
-        for line in self.lines.feed(chunk):
+    def feed(self, chunk: bytes) -> Iterator[HttpResponse]:
+        for raw in self.lines.feed(chunk):
+            line = raw.decode("utf-8", errors="replace")
             if self.first:
                 self.first = False
                 line = line.removeprefix("\ufeff")
             if not line:
+                event, self.event = self.event, ""
+                self.size = self.count = 0
                 if self.data:
+                    self.events += 1
+                    if self.events > MAX_EVENTS:
+                        raise ResponseLimitError("Too many SSE events.")
                     body = "\n".join(self.data)
                     self.data.clear()
-                    yield body
-            elif line == "data" or line.startswith("data:"):
-                self.data.append(line.partition(":")[2].removeprefix(" "))
+                    yield HttpResponse(
+                        body=body,
+                        event=event or "message",
+                        last_event_id=self.last_event_id,
+                        retry=self.retry,
+                    )
+                continue
+
+            self.size += len(raw) + 1
+            self.count += 1
+            if self.size > MAX_EVENT_BYTES or self.count > MAX_EVENT_LINES:
+                raise ResponseLimitError("SSE event is too large.")
+            field, _, value = line.partition(":")
+            value = value.removeprefix(" ")
+            if field == "data":
+                self.data.append(value)
+            elif field == "event":
+                self.event = value
+            elif field == "id" and "\0" not in value:
+                self.last_event_id = value
+            elif field == "retry" and value.isascii() and value.isdigit():
+                digits = value.lstrip("0") or "0"
+                if len(digits) > 19:
+                    raise ResponseLimitError("SSE retry interval is too large.")
+                self.retry = int(digits)
 
 
 class EventStream:
-    """Expose complete event payloads, or one ordinary JSON response."""
+    """Keep a JSON response distinct from an unnamed SSE message."""
 
     def __init__(self, response: httpx2.Response) -> None:
         self._response = response
-        self._headers = dict(response.headers)
-        content_type = response.headers.get("content-type", "")
-        media_type = content_type.partition(";")[0].strip().lower()
-        self._json = media_type == "application/json" or media_type.endswith("+json")
+        self._json = is_json(response, streaming=True)
+        self._body = ResponseBody(response)
+        self._events = _SseEvents()
 
-    def _message(self, body: str) -> HttpResponse:
-        response = HttpResponse(headers=self._headers, body=body)
-        response._stream_request = self._response.request
-        return response
+    def _message(self, message: HttpResponse) -> HttpResponse:
+        message._request = self._response.request
+        message.status_code = self._response.status_code
+        message.headers = dict(self._response.headers)
+        return message
 
     def __iter__(self) -> Iterator[HttpResponse]:
-        if self._json:
-            yield self._message(self._response.read().decode("utf-8-sig"))
-            return
-        events = _SseEvents()
-        for chunk in self._response.iter_bytes():
-            for body in events.feed(chunk):
-                yield self._message(body)
+        with closing(self._body.chunks()) as chunks:
+            if self._json:
+                data = bytearray()
+                for chunk in chunks:
+                    data.extend(chunk)
+                yield self._message(HttpResponse(body=data.decode("utf-8-sig")))
+                return
+            for chunk in chunks:
+                for event in self._events.feed(chunk):
+                    yield self._message(event)
 
-    async def __aiter__(self) -> AsyncIterator[HttpResponse]:
-        if self._json:
-            yield self._message((await self._response.aread()).decode("utf-8-sig"))
-            return
-        events = _SseEvents()
-        async for chunk in self._response.aiter_bytes():
-            for body in events.feed(chunk):
-                yield self._message(body)
+    async def __aiter__(self) -> AsyncGenerator[HttpResponse, None]:
+        async with aclosing(self._body.async_chunks()) as chunks:
+            if self._json:
+                data = bytearray()
+                async for chunk in chunks:
+                    data.extend(chunk)
+                yield self._message(HttpResponse(body=data.decode("utf-8-sig")))
+                return
+            async for chunk in chunks:
+                for event in self._events.feed(chunk):
+                    yield self._message(event)

@@ -1,12 +1,14 @@
 """HTTP transport shared by synchronous and asynchronous API clients."""
 
 from collections.abc import AsyncGenerator, Callable, Generator, Iterator, Mapping
-from contextlib import aclosing, closing
-from typing import Any, Literal
+from contextlib import aclosing
+from typing import Any, Literal, NamedTuple, cast
 
 import httpx2
 import tenacity
 
+from ._body import async_read_response, read_response
+from ._result import aclose_stream, close_stream
 from ._streaming import EventStream
 from .types import (
     ApiModel,
@@ -20,6 +22,11 @@ from .types import (
 _Body = dict[str, object] | bytes
 _Params = Mapping[str, Any] | None
 _BuildRequest = Callable[[httpx2.Client | httpx2.AsyncClient], httpx2.Request]
+
+
+class _PostOptions(NamedTuple):
+    options: HttpOptions
+    headers: dict[str, str] | None
 
 
 def _merge_headers(*sources: dict[str, str] | None) -> dict[str, str]:
@@ -126,7 +133,7 @@ class HttpClient:
         auth_headers = self._auth_headers()
         self._protected_headers = {"host"} | {name.lower() for name in auth_headers}
         options.headers = _merge_headers(
-            {"Content-Type": "application/json"},
+            {"Content-Type": "application/json", "Accept-Encoding": "gzip, deflate"},
             options.headers,
             auth_headers,
         )
@@ -228,18 +235,29 @@ class HttpClient:
                 data = self._merge_body(data, options.extra_body)
         return options.headers, data
 
+    def prepare_post(
+        self, data: dict[str, Any], overrides: HttpOptionsInput | None
+    ) -> tuple[dict[str, Any], _PostOptions]:
+        """Resolve body overrides once, before they drive stream or follow-up state."""
+        options = self._request_options(overrides)
+        headers, body = self._headers_and_body("post", data, options)
+        return cast(dict[str, Any], body), _PostOptions(options, headers)
+
     def _prepare_request(
         self,
         method: str,
         path: str,
         data: _Body,
-        overrides: HttpOptionsInput | None,
+        overrides: HttpOptionsInput | _PostOptions | None,
         params: _Params,
     ) -> tuple[_BuildRequest, HttpRetryOptions | None]:
         """Validate now, then build once using the sending client's defaults."""
-        options = self._request_options(overrides)
+        if isinstance(overrides, _PostOptions):
+            options, headers = overrides
+        else:
+            options = self._request_options(overrides)
+            headers, data = self._headers_and_body(method, data, options)
         url = self._build_url(options, path)
-        headers, data = self._headers_and_body(method, data, options)
         send_json = isinstance(data, dict) and (bool(data) or method.lower() == "post")
 
         def build(client: httpx2.Client | httpx2.AsyncClient) -> httpx2.Request:
@@ -261,20 +279,18 @@ class HttpClient:
         retry_options: HttpRetryOptions | None,
         *,
         stream: bool = False,
-    ) -> httpx2.Response:
+    ) -> httpx2.Response | HttpResponse:
         client = self._httpx_client
         if client is None:
             raise RuntimeError("This client only supports asynchronous requests.")
         # JSON and byte bodies are buffered by httpx2 and can be sent again.
         request = build(client)
 
-        def send() -> httpx2.Response:
-            response = client.send(request, stream=stream, follow_redirects=False)
-            if stream and not response.is_success:
-                # Preserve the error body and release the connection before retrying.
-                with closing(response):
-                    response.read()
-            return response.raise_for_status()
+        def send() -> httpx2.Response | HttpResponse:
+            response = client.send(request, stream=True, follow_redirects=False)
+            if stream and response.status_code == 200:
+                return response
+            return read_response(response)
 
         retry = _retry_args(retry_options)
         return tenacity.Retrying(**retry)(send) if retry else send()
@@ -285,18 +301,17 @@ class HttpClient:
         retry_options: HttpRetryOptions | None,
         *,
         stream: bool = False,
-    ) -> httpx2.Response:
+    ) -> httpx2.Response | HttpResponse:
         client = self._async_httpx_client
         if client is None:
             raise RuntimeError("This client only supports synchronous requests.")
         request = build(client)
 
-        async def send() -> httpx2.Response:
-            response = await client.send(request, stream=stream, follow_redirects=False)
-            if stream and not response.is_success:
-                async with aclosing(response):
-                    await response.aread()
-            return response.raise_for_status()
+        async def send() -> httpx2.Response | HttpResponse:
+            response = await client.send(request, stream=True, follow_redirects=False)
+            if stream and response.status_code == 200:
+                return response
+            return await async_read_response(response)
 
         retry = _retry_args(retry_options)
         if retry is None:
@@ -308,7 +323,7 @@ class HttpClient:
         http_method: str,
         path: str,
         body: _Body,
-        http_options: HttpOptionsInput | None = None,
+        http_options: HttpOptionsInput | _PostOptions | None = None,
         *,
         params: _Params = None,
     ) -> HttpResponse:
@@ -316,30 +331,28 @@ class HttpClient:
         build, retry = self._prepare_request(
             http_method, path, body, http_options, params
         )
-        response = self._request(build, retry)
-        return HttpResponse(headers=dict(response.headers), body=response.text)
+        return cast(HttpResponse, self._request(build, retry))
 
     async def async_request(
         self,
         http_method: str,
         path: str,
         body: _Body,
-        http_options: HttpOptionsInput | None = None,
+        http_options: HttpOptionsInput | _PostOptions | None = None,
         *,
         params: _Params = None,
     ) -> HttpResponse:
         build, retry = self._prepare_request(
             http_method, path, body, http_options, params
         )
-        response = await self._async_request(build, retry)
-        return HttpResponse(headers=dict(response.headers), body=response.text)
+        return cast(HttpResponse, await self._async_request(build, retry))
 
     def request_streamed(
         self,
         http_method: str,
         path: str,
         body: _Body,
-        http_options: HttpOptionsInput | None = None,
+        http_options: HttpOptionsInput | _PostOptions | None = None,
         *,
         params: _Params = None,
     ) -> Generator[HttpResponse, None, None]:
@@ -347,7 +360,8 @@ class HttpClient:
         build, retry = self._prepare_request(
             http_method, path, body, http_options, params
         )
-        with closing(self._request(build, retry, stream=True)) as response:
+        response = cast(httpx2.Response, self._request(build, retry, stream=True))
+        with close_stream(response):
             yield from EventStream(response)
 
     async def async_request_streamed(
@@ -355,7 +369,7 @@ class HttpClient:
         http_method: str,
         path: str,
         body: _Body,
-        http_options: HttpOptionsInput | None = None,
+        http_options: HttpOptionsInput | _PostOptions | None = None,
         *,
         params: _Params = None,
     ) -> AsyncGenerator[HttpResponse, None]:
@@ -365,9 +379,12 @@ class HttpClient:
 
         async def events() -> AsyncGenerator[HttpResponse, None]:
             # Acquire the connection only when the caller starts iterating.
-            response = await self._async_request(build, retry, stream=True)
-            async with aclosing(response):
-                async for event in EventStream(response):
+            response = cast(httpx2.Response, await self._async_request(build, retry, stream=True))
+            async with (
+                aclose_stream(response),
+                aclosing(EventStream(response).__aiter__()) as messages,
+            ):
+                async for event in messages:
                     yield event
 
         return events()
