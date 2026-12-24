@@ -1,0 +1,13 @@
+// 与 tweb 一致，完整动效同时启用 1 和 2，关闭时只有 0。
+@mixin animation-level($level: 2) {
+  body.animation-level-#{$level} & {
+    @content;
+  }
+}
+
+// CSS Modules 只局部化组件选择器，保留 body 上的全局类名。
+@mixin animation-level-global($level: 2) {
+  :global(body.animation-level-#{$level}) & {
+    @content;
+  }
+}

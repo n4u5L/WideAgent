@@ -1,0 +1,37 @@
+import type { LanguagePack } from '../types'
+
+export const en = {
+  'ChainOfThought.Label': 'Reasoning and tools',
+  'ChainOfThought.Expand': {
+    one: 'Show more (%1$d step total)',
+    other: 'Show more (%1$d steps total)',
+  },
+  'ChainOfThought.Collapse': 'Collapse',
+  'ChainOfThought.Finished': {
+    one: 'Completed in %2$s · %1$d tool call',
+    other: 'Completed in %2$s · %1$d tool calls',
+  },
+  'ChainOfThought.Waiting': 'Thinking…',
+  'ChainOfThought.Thinking': 'Thinking',
+  'ChainOfThought.Reasoning': 'Reasoning',
+  'ChainOfThought.Timed': '%1$s · %2$s',
+  'Tool.Search': 'Search the web',
+  'Tool.Searching': 'Searching the web',
+  'Tool.Scrape': 'Fetch page',
+  'Tool.Scraping': 'Fetching page',
+  'Tool.ReadFile': 'Read file',
+  'Tool.ReadingFile': 'Reading file',
+  'Tool.Running': 'Running %1$s',
+  'Tool.Failed': 'Failed',
+  'Tool.NoResults': 'No results found',
+  'Tool.Results': { one: '%1$d result', other: '%1$d results' },
+  'Duration.Days': '%1$dd',
+  'Duration.Hours': '%1$dh',
+  'Duration.Minutes': '%1$dm',
+  'Duration.Seconds': '%1$ds',
+  'Duration.LiveSeconds': '%1$ss',
+  'Duration.Separator': ' ',
+  'Image.ZoomIn': 'Zoom in',
+  'Image.ZoomOut': 'Zoom out',
+  'Common.Close': 'Close',
+} satisfies LanguagePack

@@ -1,0 +1,220 @@
+"""Build OpenAI request paths and JSON bodies for both clients."""
+
+import inspect
+from collections.abc import Iterable, Mapping
+from typing import Any, cast
+from urllib.parse import quote
+
+from pydantic import BaseModel, TypeAdapter
+
+from . import types
+from ._api_client import CODEX_MODELS_PATH
+
+
+def prepare_get_model(model: str) -> str:
+    if not isinstance(model, str) or not model.strip() or model in (".", ".."):
+        raise ValueError("A valid model ID is required.")
+    # httpx2 accepts a whole path. Escape this ID as one segment, even for "org/id".
+    return f"models/{quote(model, safe=':')}"
+
+
+def prepare_list_models(
+    params: types.ListModelsParams,
+) -> tuple[str, dict[str, str]]:
+    if unknown := params.keys() - types.ListModelsParams.__annotations__.keys():
+        raise TypeError(f"Unexpected list parameters: {', '.join(sorted(unknown))}")
+    endpoint = params.get("endpoint", "models")
+    if endpoint not in ("models", "codex"):
+        raise ValueError("Expected endpoint 'models' or 'codex'.")
+    path = CODEX_MODELS_PATH if endpoint == "codex" else "models"
+    query = {}
+    version = params.get("client_version")
+    if version is not None:
+        query["client_version"] = version
+    catalog_format = params.get("format")
+    if catalog_format is not None:
+        query["format"] = catalog_format
+    return path, query
+
+
+_POST_ARGS = {"params", "extra_body", "extra_query", "extra_headers"}
+_REQUEST_DICT = TypeAdapter(dict[str, Any])
+
+
+def _history(
+    items: Iterable[object],
+    model_type: type[types.ResponseOutputItem] | type[types.ChatCompletionMessage],
+) -> list[dict[str, Any]]:
+    """Dump mixed dictionaries and models, including nested content and tool calls.
+
+    Use each object's own serializer without validating it as a request again.
+    Explicit nulls and extra fields survive, omitted response fields stay omitted.
+    """
+    # Both dicts and Pydantic models are themselves iterable. Treat one as a
+    # single item, and keep response envelopes (including HTTP headers) out.
+    if isinstance(items, (dict, BaseModel)):
+        items = [items]
+    history = []
+    for item in items:
+        if isinstance(item, dict):
+            history.append(
+                _REQUEST_DICT.dump_python(
+                    item, mode="json", by_alias=True, exclude_unset=True
+                )
+            )
+        elif isinstance(item, model_type):
+            history.append(
+                item.to_input()
+                if isinstance(item, types.ChatCompletionMessage)
+                else item.to_dict()
+            )
+        else:
+            raise TypeError(f"Expected dictionaries or {model_type.__name__} objects.")
+    return history
+
+
+def _response_input(input: types.ResponseInput) -> str | list[dict[str, Any]]:
+    if isinstance(input, str):
+        return input
+    items = types.response_input_items(input)
+    # Editing an earlier message or tool result can invalidate later reasoning
+    # on models that check the prefix. Look for prefix_mismatch in the response's
+    # input_transformations when diagnosing lost reasoning.
+    # https://developers.openai.com/api/docs/guides/reasoning#reasoning-item-removal-across-requests
+    # A dictionary can be a saved output item. Its arguments are already
+    # in the caller's chosen wire format, just like those on a typed item.
+    return _history(items, types.ResponseOutputItem)
+
+
+def _tool(value: object, *, reference: bool) -> dict[str, Any]:
+    """Keep API dictionaries intact and describe Python functions without running them."""
+    if isinstance(value, dict):
+        return value
+    if not (inspect.isfunction(value) or inspect.ismethod(value)):
+        raise TypeError("Expected a tool dictionary, Python function or bound method.")
+    tool: dict[str, Any] = {"type": "function", "name": value.__name__}
+    if not reference:
+        schema = TypeAdapter(cast(Any, value)).json_schema()
+        if schema.get("type") != "object":
+            raise ValueError("A function tool must accept named arguments.")
+        tool["parameters"] = schema
+        # Responses can infer strict mode when the flag is omitted, making
+        # optional parameters required. Opt out to preserve Python defaults.
+        # https://developers.openai.com/api/docs/guides/function-calling#strict-mode
+        tool["strict"] = False
+        if description := inspect.getdoc(value):
+            tool["description"] = description
+    return tool
+
+
+def _tool_list(tools: Iterable[object], *, references: bool) -> list[dict[str, Any]]:
+    if isinstance(tools, (str, bytes, dict)):
+        raise TypeError("Pass tools as a list, even for a single tool.")
+    return [_tool(tool, reference=references) for tool in tools]
+
+
+def _strict_schema(schema: dict[str, Any]) -> None:
+    """Apply strict object rules to a freshly generated Pydantic schema."""
+    # Strict output requires every object to reject extra keys and list every
+    # property as required. An optional value is represented by allowing null.
+    # https://developers.openai.com/api/docs/guides/structured-outputs#supported-schemas
+    if schema.get("type") == "object":
+        if schema.get("additionalProperties", False) is not False:
+            raise ValueError("Strict JSON output requires objects with fixed fields.")
+        schema["additionalProperties"] = False
+        schema["required"] = list(schema.get("properties", {}))
+    schema.pop("default", None)
+    for key in ("$defs", "properties"):
+        for child in schema.get(key, {}).values():
+            _strict_schema(child)
+    for key in ("anyOf", "allOf", "oneOf", "prefixItems"):
+        for child in schema.get(key, []):
+            _strict_schema(child)
+    if isinstance(schema.get("items"), dict):
+        _strict_schema(schema["items"])
+
+
+def _text_format(model: type[BaseModel]) -> types.ResponseTextFormatParam:
+    if not issubclass(model, BaseModel):
+        raise TypeError("text.format must be a format dictionary or Pydantic model.")
+    schema = model.model_json_schema()
+    _strict_schema(schema)
+    # Recursive models can put their root object in $defs.
+    if ref := schema.get("$ref"):
+        root = schema.get("$defs", {}).get(ref.removeprefix("#/$defs/"))
+        if root is not None:
+            del schema["$ref"]
+            schema = {**root, **schema}
+    if schema.get("type") != "object":
+        raise ValueError("Structured output requires a JSON object at the root.")
+    return {
+        "type": "json_schema",
+        "name": model.__name__,
+        "strict": True,
+        "schema": schema,
+    }
+
+
+def _tool_choice(tool_choice: types.ResponseToolChoice) -> str | Mapping[str, object]:
+    if callable(tool_choice):
+        return _tool(tool_choice, reference=True)
+    if isinstance(tool_choice, dict) and tool_choice.get("type") == "allowed_tools":
+        # Restrict selection through tool_choice while keeping the complete
+        # tools list stable across requests for prompt caching.
+        # https://developers.openai.com/api/docs/guides/function-calling#tool-choice
+        allowed = tool_choice.get("tools")
+        if not isinstance(allowed, Iterable):
+            raise ValueError("An allowed_tools choice requires a tools list.")
+        return {
+            **tool_choice,
+            "tools": _tool_list(allowed, references=True),
+        }
+    return tool_choice
+
+
+def prepare_response(
+    model: str,
+    input: types.ResponseInput | None,
+    params: types._ResponseContextParams,
+    *,
+    tools: types.ResponseTools | None = None,
+    tool_choice: types.ResponseToolChoice | None = None,
+    text: types.ResponseTextParam | None = None,
+    stream: bool = False,
+) -> dict[str, object]:
+    """Use identical input, tool and format representations for counting and creation."""
+    if conflicts := params.keys() & (_POST_ARGS | {"messages", "stream"}):
+        raise TypeError(f"Unexpected body parameters: {', '.join(sorted(conflicts))}")
+    body: dict[str, object] = {"model": model, **params}
+    if input is not None:
+        body["input"] = _response_input(input)
+    if tools is not None:
+        body["tools"] = _tool_list(tools, references=False)
+    if tool_choice is not None:
+        body["tool_choice"] = _tool_choice(tool_choice)
+    if text is not None:
+        if isinstance(fmt := text.get("format"), type):
+            text = {**text, "format": _text_format(fmt)}
+        body["text"] = text
+    if stream:
+        body["stream"] = True
+    return body
+
+
+def prepare_create_chat_completion(
+    model: str,
+    messages: types.ChatMessages,
+    params: types.ChatCompletionCreateParams,
+    *,
+    stream: bool,
+) -> dict[str, object]:
+    if conflicts := params.keys() & (_POST_ARGS | {"input"}):
+        raise TypeError(f"Unexpected body parameters: {', '.join(sorted(conflicts))}")
+    body: dict[str, object] = {
+        "model": model,
+        **params,
+        "messages": _history(messages, types.ChatCompletionMessage),
+    }
+    if stream:
+        body["stream"] = True
+    return body
