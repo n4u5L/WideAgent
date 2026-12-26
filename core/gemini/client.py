@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncGenerator, Generator
 from enum import EnumMeta
+import json
 from functools import partial
 from typing import Any, Literal, NamedTuple, TypeVar, Unpack, overload
 
@@ -174,8 +175,18 @@ def _observe(
 ) -> _Response:
     body = response.body or ""
     data = client._decode_json(response, state.budget)
-    if response.event not in (None, "message"):
+    if response.event not in (None, "message") and not client._gateway_compatibility:
         raise types.StreamError("Unexpected Gemini generation event.")
+    if client._gateway_compatibility:
+        usage = data.get("usageMetadata", data.get("usage_metadata"))
+        if isinstance(usage, dict):
+            changed = False
+            for key, value in usage.items():
+                if key.endswith(("TokenCount", "_token_count")) and isinstance(value, float):
+                    usage[key] = int(value) if value.is_integer() else None
+                    changed = True
+            if changed:
+                body = json.dumps(data, ensure_ascii=False)
     state.check_size(data, len(body.encode("utf-8")))
     # Strict JSON mode also accepts wire timestamps (modelStatus.retirementTime).
     # The first pass protects the envelope and bounds typed model creation.
@@ -190,7 +201,7 @@ def _observe(
     chunk.automatic_function_calling_history = None
     chunk.http_response = response.metadata()
     client._api_client._verify_response(chunk)
-    return state.observe(chunk)
+    return state.observe(chunk, allow_id_change=client._gateway_compatibility)
 
 
 def _parse_structured_output(response: _Response, schema: Any) -> Any:
@@ -405,6 +416,12 @@ class Client(_client.SyncClient[BaseApiClient]):
                     )
                     with close_stream(responses):
                         for response in responses:
+                            if self._gateway_compatibility:
+                                if _client.is_heartbeat(response):
+                                    continue
+                                if response.event and (response.body or "").strip() == "[DONE]":
+                                    state.finish_text()
+                                    break
                             chunk = _observe(self, response, state)
                             if visible_history:
                                 chunk.automatic_function_calling_history = visible_history
@@ -604,6 +621,12 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
                     )
                     async with aclose_stream(responses):
                         async for response in responses:
+                            if self._gateway_compatibility:
+                                if _client.is_heartbeat(response):
+                                    continue
+                                if response.event and (response.body or "").strip() == "[DONE]":
+                                    state.finish_text()
+                                    break
                             chunk = _observe(self, response, state)
                             if visible_history:
                                 chunk.automatic_function_calling_history = visible_history

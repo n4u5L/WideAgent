@@ -1,11 +1,13 @@
 """Correlate Responses API events without treating a delta as a finished item."""
 
 from base64 import b64decode
+from unicodedata import normalize
 from typing import Any
 
 from ..common._json import JsonBudget
 from ..common._models import construct_model
 from . import types
+from ..common.types import StreamInterruptedError
 from .types import StreamError
 
 MAX_OUTPUT_ITEMS = 4096
@@ -53,7 +55,8 @@ def _string(value: Any, field: str) -> str:
 class _Text:
     """An initial value and deltas are incremental. A done value is a snapshot."""
 
-    def __init__(self, initial: str = "") -> None:
+    def __init__(self, initial: str = "", *, normalize_text: bool = False) -> None:
+        self.normalize_text = normalize_text
         self.pieces = [initial] if initial else []
         self.done = False
 
@@ -64,8 +67,12 @@ class _Text:
 
     def check(self, value: Any) -> None:
         value = _string(value, "snapshot")
-        if self.pieces and value != "".join(self.pieces):
-            raise StreamError("Responses snapshot disagrees with streamed text.")
+        if self.pieces and value != (streamed := "".join(self.pieces)):
+            if not self.normalize_text or (
+                normalize("NFC", value.replace("\r\n", "\n").rstrip("\n"))
+                != normalize("NFC", streamed.replace("\r\n", "\n").rstrip("\n"))
+            ):
+                raise StreamError("Responses snapshot disagrees with streamed text.")
         self.pieces = [value]
 
     def close(self, data: _Data, key: str, *, optional: bool = False) -> None:
@@ -81,10 +88,10 @@ class _Text:
 
 
 class _Part:
-    def __init__(self, part: _Data) -> None:
+    def __init__(self, part: _Data, *, gateway: bool = False) -> None:
         self.data = part
         self.key = "refusal" if part["type"] == "refusal" else "text"
-        self.text = _Text(part.get(self.key) or "")
+        self.text = _Text(part.get(self.key) or "", normalize_text=gateway)
         self.annotations = dict(enumerate(part.get("annotations") or ()))
         self.logprobs = list(part.get("logprobs") or ())
         self.done = False
@@ -120,7 +127,8 @@ class _Part:
 
 
 class _Item:
-    def __init__(self, item: _Data) -> None:
+    def __init__(self, item: _Data, *, gateway: bool = False) -> None:
+        self.gateway = gateway
         self.data = item
         self.done = False
         self.parts: dict[tuple[str, int], _Part] = {}
@@ -130,7 +138,7 @@ class _Item:
         self.hosted_status: str | None = None
         for field in ("content", "summary"):
             for index, part in enumerate(item.get(field) or ()):
-                self.parts[field, index] = _Part(part)
+                self.parts[field, index] = _Part(part, gateway=self.gateway)
 
     def identify(self, fields: _Data) -> None:
         for key in _IDENTITY:
@@ -152,9 +160,11 @@ class _Item:
         if action == "added":
             if key in self.parts:
                 raise StreamError("Duplicate Responses content part.")
-            self.parts[key] = _Part(part)
+            self.parts[key] = _Part(part, gateway=self.gateway)
         else:
             current = self.parts.get(key)
+            if current is None and self.gateway:
+                self.parts[key] = current = _Part(part, gateway=True)
             if current is None or current.done:
                 raise StreamError("Unexpected Responses content part completion.")
             current.check(part)
@@ -173,9 +183,9 @@ class _Item:
         if part is None:
             # new-api sends output_text straight after the message was added.
             # sub2api likewise streams summaries without a part-added event.
-            if kind not in ("output_text", "reasoning_summary_text"):
+            if not self.gateway and kind not in ("output_text", "reasoning_summary_text"):
                 raise StreamError("Missing Responses content part.")
-            self.parts[key] = part = _Part({"type": part_type})
+            self.parts[key] = part = _Part({"type": part_type}, gateway=self.gateway)
         if part.data["type"] != part_type:
             raise StreamError("Responses delta targets a different part type.")
         if action == "annotation":
@@ -280,7 +290,7 @@ class _Item:
             for field in ("content", "summary"):
                 for index, part in enumerate(item.get(field) or ()):
                     if (field, index) not in self.parts:
-                        self.parts[field, index] = _Part(part)
+                        self.parts[field, index] = _Part(part, gateway=self.gateway)
             for field, text in self.payloads.items():
                 text.check(item.get(field))
             self.data = item
@@ -311,7 +321,8 @@ class _Item:
 
 
 class ResponseState:
-    def __init__(self, strict: bool) -> None:
+    def __init__(self, strict: bool, *, gateway: bool = False) -> None:
+        self.gateway = gateway
         self.budget = JsonBudget()
         self.strict = strict
         self.sequence: int | None = None
@@ -348,14 +359,22 @@ class ResponseState:
                     return  # openai-python supports empty placeholders and sparse indices.
                 if current is not None:
                     raise StreamError("Duplicate Responses output index.")
-                self.items[index] = current = _Item(item)
+                self.items[index] = current = _Item(item, gateway=self.gateway)
             else:
                 if item is None or current is not None and current.done:
                     raise StreamError("Invalid Responses output_item.done.")
                 if current is None:
-                    self.items[index] = current = _Item(item)
+                    self.items[index] = current = _Item(item, gateway=self.gateway)
                 current.data = current.snapshot(item)
                 current.done = True
+        if current is None and self.gateway:
+            if kind in _TEXT or kind in ("content_part", "reasoning_summary_part"):
+                inferred = {"type": "reasoning"} if kind.startswith("reasoning") else {"type": "message", "role": "assistant"}
+            elif kind in _PAYLOAD:
+                inferred = {"type": _PAYLOAD[kind][0]}
+            else:
+                raise StreamError(f"Unknown Responses output index {index}.")
+            self.items[index] = current = _Item(inferred, gateway=True)
         if current is None:
             raise StreamError(f"Unknown Responses output index {index}.")
         current.identify({"id": data.get("item_id"), "call_id": data.get("call_id"),
@@ -396,7 +415,7 @@ class ResponseState:
     def _output(self, response: _Data, status: str) -> None:
         output = response.get("output")
         terminal = status in _TERMINAL
-        if output is None:
+        if output is None or self.gateway and terminal and output == [] and self.items:
             if terminal:
                 # A missing array can fall back to item snapshots. Only
                 # output_item.done certifies an item in a successful response.
@@ -425,7 +444,7 @@ class ResponseState:
             pending.discard(index)
             current = self.items.get(index)
             if current is None:
-                self.items[index] = current = _Item(item)
+                self.items[index] = current = _Item(item, gateway=self.gateway)
             else:
                 current.identify(item)
             self._bind(index, current)
@@ -447,11 +466,15 @@ class ResponseState:
 
     def _lifecycle(self, name: str, data: _Data) -> None:
         raw = data.get("response")
-        if not isinstance(raw, dict) or not isinstance(raw.get("id"), str) or not raw["id"]:
-            raise StreamError("Missing Responses lifecycle response or ID.")
-        if self.response_id is not None and self.response_id != raw["id"]:
-            raise StreamError("Responses lifecycle ID changed.")
-        self.response_id = raw["id"]
+        if not isinstance(raw, dict):
+            raise StreamError("Missing Responses lifecycle response.")
+        identity = raw.get("id")
+        if identity or not self.gateway:
+            if not isinstance(identity, str) or not identity:
+                raise StreamError("Missing Responses lifecycle ID.")
+            if self.response_id is not None and self.response_id != identity:
+                raise StreamError("Responses lifecycle ID changed.")
+            self.response_id = identity
         if raw.get("object", "response") != "response":
             raise StreamError("Unexpected Responses object.")
         status = raw.get("status")
@@ -503,9 +526,28 @@ class ResponseState:
         name = _string(data.get("type"), "event type")
         if not name:
             raise StreamError("Missing Responses event type.")
-        if "sequence_number" in data:
+        if self.gateway:
+            if name.startswith("response.output_item.") and isinstance(data.get("item"), dict):
+                item = data["item"]
+                if item.get("type") == "message":
+                    item.setdefault("role", "assistant")
+            if name in ("response.done", "response.completed") and isinstance(data.get("response"), dict):
+                status = data["response"].get("status")
+                if status in ("incomplete", "failed", "cancelled") or name == "response.done" and not status:
+                    data["type"] = name = "response." + (status or "completed")
+            if name == "response.canceled":
+                data["type"] = name = "response.cancelled"
+            if name in ("response.failed", "response.incomplete") and data.get("response") is None:
+                data["response"] = {key: value for key, value in data.items() if key != "type"}
+            if name.startswith("response.") and name[9:] not in _LIFECYCLE:
+                data.setdefault("output_index", self.ids.get(data.get("item_id"), 0))
+                if name.startswith(("response.output_text.", "response.refusal.", "response.content_part.", "response.reasoning_text.")):
+                    data.setdefault("content_index", 0)
+                if name.startswith("response.reasoning_summary"):
+                    data.setdefault("summary_index", 0)
+        if data.get("sequence_number") is not None:
             sequence = _index(data, "sequence_number")
-            if self.sequence is not None and sequence <= self.sequence:
+            if not self.gateway and self.sequence is not None and sequence <= self.sequence:
                 raise StreamError("Responses sequence_number did not advance.")
             self.sequence = sequence
         if "response_id" in data:
@@ -546,5 +588,5 @@ class ResponseState:
     def finish(self, done: bool) -> types.Response:
         if self.final is None:
             boundary = "[DONE]" if done else "EOF"
-            raise StreamError(f"Received {boundary} before a terminal Responses event.")
+            raise StreamInterruptedError(f"Received {boundary} before a terminal Responses event.")
         return self.final

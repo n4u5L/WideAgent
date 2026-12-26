@@ -5,6 +5,7 @@ from typing import Any, TypeVar
 import httpx2
 
 from ..common._json import JsonBudget
+from ..common.types import StreamInterruptedError
 from . import types
 from ._requests import snake_keys
 
@@ -242,10 +243,14 @@ class Generation:
                 if self._parts > MAX_PARTS:
                     raise types.ResponseLimitError("Too many Gemini content parts.")
 
-    def observe(self, chunk: types.GenerateContentResponse) -> types.GenerateContentResponse:
+    def observe(
+        self, chunk: types.GenerateContentResponse, *, allow_id_change: bool = False,
+    ) -> types.GenerateContentResponse:
         # No model or mutable subobject subsequently exposed to the caller
         # can change a checkpoint, a function invocation or the final result.
         part = chunk.model_copy(deep=True)
+        if allow_id_change and self._current.response_id:
+            part.model_fields_set.discard("response_id")
         _accumulate(self._current, part)
         seen = set()
         for candidate in part.candidates or ():
@@ -295,6 +300,16 @@ class Generation:
             chunk = chunk.model_copy(update={"usage_metadata": usage.model_copy(deep=True)})
         return chunk
 
+    def finish_text(self) -> None:
+        for candidate in self._candidates.values():
+            if candidate.finish_reason or candidate.continuation_token or not candidate.content:
+                continue
+            parts = candidate.content.parts or ()
+            if any(part.text and not part.thought for part in parts) and all(
+                not part.model_fields_set.difference({"text", "thought", "thought_signature"}) for part in parts
+            ):
+                candidate.finish_reason = "STOP"
+
     def _commit(self) -> None:
         if self._candidates:
             self._current.candidates = [self._candidates[i] for i in sorted(self._candidates)]
@@ -330,7 +345,7 @@ class Generation:
             if not candidates or any(not c.finish_reason for c in candidates.values()):
                 if self._last_error and not self._has_parts:
                     raise self._last_error
-                raise types.StreamError("Gemini generation ended without a finish reason.")
+                raise StreamInterruptedError("Gemini generation ended without a finish reason.")
             if max(candidates) != len(candidates) - 1 or (
                 self._count is not None and len(candidates) != self._count
             ):

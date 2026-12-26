@@ -19,6 +19,11 @@ from .types import (
     _decode_dot_segment,
 )
 
+# Some gateways flush compressed output only when a buffer fills. Request
+# identity encoding for SSE so small events can arrive as they are written.
+_STREAM_HEADERS = {
+    "Accept": "text/event-stream", "Accept-Encoding": "identity", "Cache-Control": "no-cache",
+}
 _Body = dict[str, object] | bytes
 _Params = Mapping[str, Any] | None
 _BuildRequest = Callable[[httpx2.Client | httpx2.AsyncClient], httpx2.Request]
@@ -115,9 +120,9 @@ class HttpClient:
         *,
         _mode: Literal["sync", "async", "both"] = "both",
     ) -> None:
-        if not isinstance(api_key, str) or not api_key.strip():
+        if api_key is not None and (not isinstance(api_key, str) or not api_key.strip()):
             raise ValueError("api_key must be a non-empty string.")
-        self.api_key = api_key.strip()
+        self.api_key = api_key.strip() if api_key else None
 
         options = HttpOptions.model_validate(
             {} if http_options is None else http_options
@@ -130,8 +135,10 @@ class HttpClient:
         self.is_default_api_version = options.api_version is None
         if self.is_default_api_version:
             options.api_version = self._default_api_version
-        auth_headers = self._auth_headers()
-        self._protected_headers = {"host"} | {name.lower() for name in auth_headers}
+        # A gateway may accept anonymous requests or client-level auth headers.
+        # Keep credentials protected from per-request overrides in either case.
+        auth_headers = self._auth_headers() if self.api_key else {}
+        self._protected_headers = {"host", "authorization", "x-goog-api-key"} | {name.lower() for name in auth_headers}
         options.headers = _merge_headers(
             {"Content-Type": "application/json", "Accept-Encoding": "gzip, deflate"},
             options.headers,
@@ -285,6 +292,8 @@ class HttpClient:
             raise RuntimeError("This client only supports asynchronous requests.")
         # JSON and byte bodies are buffered by httpx2 and can be sent again.
         request = build(client)
+        if stream:
+            request.headers.update(_STREAM_HEADERS)
 
         def send() -> httpx2.Response | HttpResponse:
             response = client.send(request, stream=True, follow_redirects=False)
@@ -306,6 +315,8 @@ class HttpClient:
         if client is None:
             raise RuntimeError("This client only supports synchronous requests.")
         request = build(client)
+        if stream:
+            request.headers.update(_STREAM_HEADERS)
 
         async def send() -> httpx2.Response | HttpResponse:
             response = await client.send(request, stream=True, follow_redirects=False)

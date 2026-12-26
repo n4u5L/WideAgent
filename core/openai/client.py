@@ -95,6 +95,8 @@ def _decode_event(
         if data.get("type") == "response.failed" or data.get("error") is not None:
             raise types.ApiError("OpenAI error", response, data)
         raise types.StreamError("Expected OpenAI SSE, received a JSON document.")
+    if client._gateway_compatibility and response.event and response.event.startswith("response."):
+        data.setdefault("type", response.event)
     if response.event != "message" and response.event != data.get("type"):
         raise types.StreamError("OpenAI SSE event name disagrees with the JSON type.")
     try:
@@ -222,7 +224,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         text_format = _output_format(text)
         if stream:
             return self._stream(
-                path, body, http_options, ResponseState(self._strict_response_validation), text_format
+                path, body, http_options, ResponseState(self._strict_response_validation, gateway=self._gateway_compatibility), text_format
             )
         response = self._api_client.request("post", path, body, http_options)
         return _decode_response(self, response, types.Response, text_format)
@@ -269,7 +271,7 @@ class Client(_client.SyncClient[BaseApiClient]):
         path = "chat/completions"
         if stream:
             body, options = self._api_client.prepare_post(body, http_options)
-            return self._stream(path, body, options, ChatState(body))
+            return self._stream(path, body, options, ChatState(body, gateway=self._gateway_compatibility))
         response = self._api_client.request("post", path, body, http_options)
         return _decode_response(self, response, types.ChatCompletion)
 
@@ -289,12 +291,18 @@ class Client(_client.SyncClient[BaseApiClient]):
             done = False
             with close_stream(responses):
                 for response in responses:
+                    if self._gateway_compatibility and _client.is_heartbeat(response):
+                        continue
                     event = _decode_event(self, response, state, text_format)
                     if event is None:
                         done = True
                         break
                     last = response
                     yield event
+                    if self._gateway_compatibility and isinstance(state, ResponseState) and state.final is not None:
+                        break
+            if self._gateway_compatibility and isinstance(state, ChatState) and last is not None and last.framed:
+                done = True
             result.value = _finish(state, last, done, text_format)
 
         return types.Stream(events)
@@ -398,7 +406,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         text_format = _output_format(text)
         if stream:
             return self._stream(
-                path, body, http_options, ResponseState(self._strict_response_validation), text_format
+                path, body, http_options, ResponseState(self._strict_response_validation, gateway=self._gateway_compatibility), text_format
             )
         response = await self._api_client.async_request(
             "post", path, body, http_options
@@ -447,7 +455,7 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
         path = "chat/completions"
         if stream:
             body, options = self._api_client.prepare_post(body, http_options)
-            return self._stream(path, body, options, ChatState(body))
+            return self._stream(path, body, options, ChatState(body, gateway=self._gateway_compatibility))
         response = await self._api_client.async_request(
             "post", path, body, http_options
         )
@@ -469,12 +477,18 @@ class AsyncClient(_client.AsyncClient[BaseApiClient]):
             done = False
             async with aclose_stream(responses):
                 async for response in responses:
+                    if self._gateway_compatibility and _client.is_heartbeat(response):
+                        continue
                     event = _decode_event(self, response, state, text_format)
                     if event is None:
                         done = True
                         break
                     last = response
                     yield event
+                    if self._gateway_compatibility and isinstance(state, ResponseState) and state.final is not None:
+                        break
+            if self._gateway_compatibility and isinstance(state, ChatState) and last is not None and last.framed:
+                done = True
             result.value = _finish(state, last, done, text_format)
 
         return types.AsyncStream(events)

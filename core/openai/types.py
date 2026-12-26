@@ -664,9 +664,9 @@ def _is_compaction(item: ResponseInputItem) -> bool:
 
 
 class ResponseUsage(_BaseModel):
-    input_tokens: int
-    output_tokens: int
-    total_tokens: int
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
     input_tokens_details: dict[str, Any] | None = None
     output_tokens_details: dict[str, Any] | None = None
 
@@ -947,17 +947,17 @@ class ChatCompletionChunkChoice(_ChatChoice):
 
 
 class CompletionUsage(_BaseModel):
-    prompt_tokens: int
-    completion_tokens: int
-    total_tokens: int
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
     prompt_tokens_details: dict[str, Any] | None = None
     completion_tokens_details: dict[str, Any] | None = None
 
 
 class _ChatResult(_APIResponse):
-    id: str
-    model: str
-    created: int
+    id: str | None = None
+    model: str | None = None
+    created: int | None = None
     service_tier: str | None = None
     system_fingerprint: str | None = None
     usage: CompletionUsage | None = None

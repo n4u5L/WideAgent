@@ -6,6 +6,7 @@ from typing import Any
 
 from ..common._json import JsonBudget
 from . import types
+from ..common.types import StreamInterruptedError
 from .types import StreamError
 
 MAX_CHOICES = 1024
@@ -112,7 +113,7 @@ class _Choice:
 
     def finish(self, index: int) -> _Fields:
         if not self.reason:
-            raise StreamError(f"Chat choice {index} has no finish_reason.")
+            raise StreamInterruptedError(f"Chat choice {index} has no finish_reason.")
         message = self.message
         if not message.get("role"):
             raise StreamError("Missing Chat message role.")
@@ -159,7 +160,8 @@ class _Choice:
 
 
 class ChatState:
-    def __init__(self, body: _Fields) -> None:
+    def __init__(self, body: _Fields, *, gateway: bool = False) -> None:
+        self.gateway = gateway
         self.budget = JsonBudget()
         self.n = body.get("n")
         if self.n is not None and (type(self.n) is not int or self.n <= 0):
@@ -172,11 +174,42 @@ class ChatState:
     def add(self, data: _Fields) -> types.ChatCompletionChunk:
         if isinstance(data.get("choices"), list) and len(data["choices"]) > MAX_CHOICES:
             raise types.ResponseLimitError("Too many Chat choices.")
+        if self.gateway:
+            data["object"] = "chat.completion.chunk"
+            for field in ("id", "model"):
+                if not data.get(field):
+                    data.pop(field, None)
+            created = data.get("created")
+            if isinstance(created, str) and created.isascii() and created.isdigit():
+                data["created"] = int(created)
+            elif isinstance(created, float) and created.is_integer():
+                data["created"] = int(created)
+            elif type(created) is not int:
+                data.pop("created", None)
+            if data.get("usage") is not None:
+                data.setdefault("choices", [])
+            for choice in data.get("choices") or ():
+                if not isinstance(choice, dict):
+                    raise StreamError("Invalid Chat choice.")
+                choice.setdefault("index", 0)
+                if choice.get("finish_reason") and choice.get("delta") is None:
+                    choice["delta"] = {}
+                delta = choice.get("delta")
+                if isinstance(delta, dict):
+                    for call in delta.get("tool_calls") or ():
+                        if isinstance(call, dict):
+                            call.setdefault("index", 0)
+                            if call.get("function") is not None and not call.get("type"):
+                                call["type"] = "function"
         chunk = types.ChatCompletionChunk.model_validate(data, strict=True)
-        if not chunk.id or not chunk.model:
+        if not self.gateway and (not chunk.id or not chunk.model or chunk.created is None):
             raise StreamError("Missing Chat completion identity.")
         for key in ("id", "created", "model", "system_fingerprint", "service_tier"):
-            _constant(self.fields, key, data.get(key))
+            if self.gateway and key in ("created", "system_fingerprint", "service_tier"):
+                if data.get(key) is not None:
+                    self.fields.setdefault(key, data[key])
+            else:
+                _constant(self.fields, key, data.get(key))
         for key in ("usage", "moderation"):
             if data.get(key) is not None:
                 self.fields[key] = deepcopy(data[key])
@@ -196,13 +229,16 @@ class ChatState:
 
     def finish(self, done: bool) -> types.ChatCompletion:
         if not done:
-            raise StreamError("Chat stream ended before [DONE].")
+            raise StreamInterruptedError("Chat stream ended before [DONE].")
         choices = self.choices
         if not choices or max(choices) != len(choices) - 1 or (
             self.n is not None and len(choices) != self.n
         ):
             raise StreamError("Missing Chat choices.")
-        if self.include_usage and "usage" not in self.fields:
+        if self.gateway:
+            for choice in choices.values():
+                choice.message.setdefault("role", "assistant")
+        elif self.include_usage and "usage" not in self.fields:
             raise StreamError("Missing requested Chat usage.")
         return types.ChatCompletion.model_validate({
             **self.fields,

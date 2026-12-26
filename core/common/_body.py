@@ -1,7 +1,9 @@
 """Bound the HTTP representation before interpreting it as JSON or SSE."""
 
 import asyncio
+import logging
 import zlib
+from time import monotonic_ns
 from collections.abc import AsyncGenerator, Generator, Iterator
 from contextlib import aclosing, contextmanager
 
@@ -21,7 +23,9 @@ def is_json(response: httpx2.Response, *, streaming: bool = False) -> bool:
     if len(values) != 1:
         raise StreamError("Expected one Content-Type header.")
     media = values[0].partition(";")[0].strip(" \t").lower()
-    if streaming and media == "text/event-stream":
+    # Some relays label SSE as plain text or binary. Only streaming requests
+    # accept these labels, and the body still has to pass the SSE parser.
+    if streaming and media in ("text/event-stream", "application/event-stream", "text/plain", "application/octet-stream"):
         return False
     if media == "application/json" or (
         media.startswith("application/") and media.endswith("+json")
@@ -54,6 +58,9 @@ class ResponseBody:
 
     def __init__(self, response: httpx2.Response) -> None:
         self.response = response
+        # Timestamp each httpx2 read before decompression. Decoding one read
+        # into several blocks must not create artificial gaps between events.
+        self.received_ns = None
         self.limit = MAX_BODY_BYTES if response.status_code == 200 else MAX_ERROR_BYTES
         self.remaining = self.limit
         self.encoded = 0
@@ -128,6 +135,7 @@ class ResponseBody:
         try:
             with _read_errors():
                 for raw in source:
+                    self.received_ns = monotonic_ns()
                     yield from self._feed(raw)
                 self._finish()
         finally:
@@ -139,6 +147,8 @@ class ResponseBody:
         async with aclosing(source):
             with _read_errors():
                 async for raw in source:
+                    self.received_ns = monotonic_ns()
+                    logging.getLogger(__name__).debug("stream raw ns=%d bytes=%d", self.received_ns, len(raw))
                     for data in self._feed(raw):
                         yield data
                 self._finish()

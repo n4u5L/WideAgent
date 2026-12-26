@@ -212,6 +212,12 @@ class HttpResponse(CamelCaseModel):
     """One JSON document or dispatched SSE message, with its HTTP context."""
 
     _request: httpx2.Request | None = PrivateAttr(default=None)
+    # Monotonic time of the read that completed the event. Events completed
+    # by the same read share a timestamp, regardless of parsing time.
+    received_ns: int | None = None
+    # HTTP framing can establish the body boundary. The provider protocol
+    # still determines whether generation finished successfully.
+    framed: bool = False
     status_code: int | None = None
     headers: dict[str, str] | None = Field(
         default=None, description="HTTP response headers."
@@ -226,6 +232,8 @@ class HttpResponse(CamelCaseModel):
     def metadata(self) -> "HttpResponse":
         """Do not retain the request (including credentials) or body in results."""
         return HttpResponse(
+            received_ns=self.received_ns,
+            framed=self.framed,
             status_code=self.status_code,
             headers=self.headers,
             event=self.event,
@@ -236,6 +244,10 @@ class HttpResponse(CamelCaseModel):
 
 class StreamError(ValueError):
     """A protocol violation or an unfinished API stream."""
+
+
+class StreamInterruptedError(StreamError):
+    """The stream ended before its protocol completion marker."""
 
 
 class ResponseLimitError(ValueError):

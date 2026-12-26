@@ -12,6 +12,25 @@ _ClientT = TypeVar("_ClientT", bound=HttpClient)
 _ModelT = TypeVar("_ModelT", bound=ApiModel)
 
 
+_HEARTBEATS = {"ping", "heartbeat", "keepalive", "keep-alive"}
+
+
+def is_heartbeat(response: HttpResponse) -> bool:
+    if response.event in (None, "error", "response.error"):
+        return False
+    body = (response.body or "").strip()
+    if not body or body in _HEARTBEATS:
+        return True
+    if response.event in _HEARTBEATS and not body.startswith("{"):
+        return True
+    if body.startswith("{") and (response.event in _HEARTBEATS or len(body) < 256 and '"type"' in body):
+        data = loads(body)
+        return isinstance(data, dict) and not data.get("error") and (
+            response.event in _HEARTBEATS or isinstance(data.get("type"), str) and data["type"] in _HEARTBEATS
+        )
+    return False
+
+
 class _BaseClient(Generic[_ClientT]):
     _api_client_type: type[_ClientT]
     _mode: Literal["sync", "async"]
@@ -23,12 +42,14 @@ class _BaseClient(Generic[_ClientT]):
         api_key: str | None = None,
         http_options: HttpOptionsInput | None = None,
         _strict_response_validation: bool = False,
+        gateway_compatibility: bool = False,
     ) -> None:
         """Construct nested responses by default, or validate them with Pydantic.
 
         The validation setting belongs to this client, even when sharing an HTTP client.
         """
         self._strict_response_validation = _strict_response_validation
+        self._gateway_compatibility = gateway_compatibility
         self._owns_api_client = api_client is None
         if api_client is None:
             api_client = self._api_client_type(

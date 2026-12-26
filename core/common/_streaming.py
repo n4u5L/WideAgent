@@ -1,5 +1,7 @@
 """Interpret UTF-8 server-sent events from one HTTP response."""
 
+import asyncio
+import logging
 import re
 from collections.abc import AsyncGenerator, Iterator
 from contextlib import aclosing, closing
@@ -7,7 +9,7 @@ from contextlib import aclosing, closing
 import httpx2
 
 from ._body import ResponseBody, is_json
-from .types import HttpResponse, ResponseLimitError
+from .types import HttpResponse, ResponseLimitError, StreamError
 
 # One logical line / one dispatch block, independent of transport chunk sizes.
 MAX_LINE_BYTES = 16 << 20
@@ -104,12 +106,32 @@ class EventStream:
         self._json = is_json(response, streaming=True)
         self._body = ResponseBody(response)
         self._events = _SseEvents()
+        # With a close-delimited HTTP/1.x body, a dropped connection looks
+        # exactly like a normal end of the response.
+        self._framed = (
+            not response.http_version.startswith("HTTP/1.")
+            or "content-length" in response.headers
+            or response.headers.get("transfer-encoding", "").lower().strip() == "chunked"
+        )
+        logging.getLogger(__name__).debug(
+            "stream status=%s encoding=%s type=%s transfer=%s via=%s", response.status_code,
+            response.headers.get("content-encoding"), response.headers.get("content-type"),
+            response.headers.get("transfer-encoding"), response.headers.get("via"),
+        )
 
     def _message(self, message: HttpResponse) -> HttpResponse:
+        message.framed = self._framed
+        message.received_ns = self._body.received_ns
         message._request = self._response.request
         message.status_code = self._response.status_code
         message.headers = dict(self._response.headers)
         return message
+
+    def _finish(self) -> None:
+        # EOF cannot replace the blank line that commits an SSE event.
+        # Report unfinished data even if the HTTP body ended cleanly.
+        if self._events.data or self._events.lines.pending.startswith(b"data:"):
+            raise StreamError("Truncated SSE event.")
 
     def __iter__(self) -> Iterator[HttpResponse]:
         with closing(self._body.chunks()) as chunks:
@@ -122,6 +144,7 @@ class EventStream:
             for chunk in chunks:
                 for event in self._events.feed(chunk):
                     yield self._message(event)
+            self._finish()
 
     async def __aiter__(self) -> AsyncGenerator[HttpResponse, None]:
         async with aclosing(self._body.async_chunks()) as chunks:
@@ -131,6 +154,14 @@ class EventStream:
                     data.extend(chunk)
                 yield self._message(HttpResponse(body=data.decode("utf-8-sig")))
                 return
+            count = 0
             async for chunk in chunks:
                 for event in self._events.feed(chunk):
                     yield self._message(event)
+                    count += 1
+                    # A buffered read can supply hundreds of events without
+                    # suspending. Give writers and cancellation a turn every
+                    # 16 events without delaying delivery of the first one.
+                    if count % 16 == 0:
+                        await asyncio.sleep(0)
+            self._finish()
